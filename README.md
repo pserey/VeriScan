@@ -27,6 +27,12 @@ LD_LIBRARY_PATH=/path/to/patched/lib/sane ./target/release/veriscan
 
 Keep the film calibration line clear across the full width, about 26 mm from the carriage's rest position. Keep the edge of any glass and tape out of this area. Preparing the scanner can take more than a minute, and the scanner may finish feeding and park before cancellation completes. Film negatives retain their original polarity.
 
+### Repeat film scans on the G4050
+
+Keep the scanner open in VeriScan between scans. The patched Genesys backend keeps the film lamp on for up to 15 minutes by default and skips warm-up if it has been lit for at least 60 seconds and is still on. Closing the scanner switches the lamp off.
+
+Genesys reuses film calibration at the same resolution and colour mode across different crops. A preview at the capture resolution can also supply that calibration. By default, calibration expires after 60 minutes. The backend saves the cache when the scanner closes and reads it on the first scan after reopening.
+
 ## Use the keyboard
 
 Tab moves between controls. In the Crop pane, type a size or position into the numeric fields and press Enter. With the preview canvas focused, use the arrow keys to nudge a crop by 0.1 mm, or hold Shift for 1 mm. Use Alt+Left and Alt+Right to select the main crop or a sub-crop. Delete removes the selected sub-crop.
