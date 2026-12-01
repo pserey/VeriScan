@@ -13,7 +13,7 @@ pub struct DeviceSummary {
 }
 
 impl DeviceSummary {
-    /// A human-readable label such as `Hewlett-Packard ScanJet G4050`.
+    /// A label combining the scanner's vendor and model.
     pub fn label(&self) -> String {
         format!("{} {}", self.vendor, self.model).trim().to_owned()
     }

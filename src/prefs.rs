@@ -211,7 +211,7 @@ mod tests {
     fn device(name: &str, model: &str) -> DeviceSummary {
         DeviceSummary {
             name: name.into(),
-            vendor: "HP".into(),
+            vendor: "Example".into(),
             model: model.into(),
             kind: "flatbed scanner".into(),
         }
@@ -219,24 +219,24 @@ mod tests {
 
     #[test]
     fn workspace_last_device_matches_unambiguously() {
-        let saved = DeviceRef::of(&device("genesys:libusb:001:098", "G4050"));
+        let saved = DeviceRef::of(&device("example:libusb:001:098", "Scan 100"));
         let replugged = [
-            device("genesys:libusb:001:101", "G4050"),
+            device("example:libusb:001:101", "Scan 100"),
             device("test:0", "x"),
         ];
         assert_eq!(
             saved.find_in(&replugged).unwrap().name,
-            "genesys:libusb:001:101"
+            "example:libusb:001:101"
         );
-        let two = [device("a", "G4050"), device("b", "G4050")];
+        let two = [device("a", "Scan 100"), device("b", "Scan 100")];
         assert!(saved.find_in(&two).is_none(), "ambiguous");
         let exact = [
-            device("a", "G4050"),
-            device("genesys:libusb:001:098", "G4050"),
+            device("a", "Scan 100"),
+            device("example:libusb:001:098", "Scan 100"),
         ];
         assert_eq!(
             saved.find_in(&exact).unwrap().name,
-            "genesys:libusb:001:098"
+            "example:libusb:001:098"
         );
     }
 
@@ -251,14 +251,12 @@ mod tests {
             resolution: Some(600.0),
             depth: Some(16),
         };
-        assert!(prefs.remember_input("HP G4050", "Flatbed", input.clone()));
-        assert!(!prefs.remember_input("HP G4050", "Flatbed", input.clone()));
+        let label = "Example Scan 100";
+        assert!(prefs.remember_input(label, "Flatbed", input.clone()));
+        assert!(!prefs.remember_input(label, "Flatbed", input.clone()));
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);
-        assert_eq!(
-            Prefs::load(&path).input("HP G4050", "Flatbed"),
-            Some(&input)
-        );
+        assert_eq!(Prefs::load(&path).input(label, "Flatbed"), Some(&input));
         // Profiles survive a reload with their IDs.
         let raw = ExportSettings {
             format: Format::UnadjustedTiff,

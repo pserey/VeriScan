@@ -2,7 +2,7 @@
 //! workspace UI headlessly. Ignored by default because it moves the scanner.
 //!
 //! ```text
-//! VERISCAN_LIVE_MODEL=G4050 VERISCAN_LIVE_OUT=<dir> \
+//! VERISCAN_LIVE_MODEL="model substring" VERISCAN_LIVE_OUT="/path/to/fresh/output" \
 //!     cargo test --release --test live_flatbed -- --ignored --nocapture
 //! ```
 //!

@@ -1,10 +1,12 @@
-//! Live G4050 film run on real hardware. Use the reviewed patched backend
-//! and a fresh output folder. The debug trace marks the start of the approach
-//! feed, where the test presses Escape to cancel its first scan.
+//! Film test on real hardware. The test expects 300 dpi on Flatbed, 600 dpi
+//! after switching to Transparency, and 16-bit RGB at `VERISCAN_LIVE_DPI`
+//! (1200 dpi by default).
+//! Enable backend logging and choose a log substring that marks the start of
+//! film feeding during preparation. The test presses Escape at that point.
 //!
 //! ```text
-//! export LD_LIBRARY_PATH=~/code/artifacts/g4050-sane-transparency/prefix-candidate/lib/sane
-//! export SANE_DEBUG_GENESYS=5 VERISCAN_LIVE_MODEL=G4050 VERISCAN_LIVE_OUT=<dir>
+//! export VERISCAN_LIVE_MODEL="model substring" VERISCAN_LIVE_OUT="/path/to/fresh/output"
+//! export VERISCAN_LIVE_APPROACH_MARKER="start of film feed log message"
 //! mkdir -p "$VERISCAN_LIVE_OUT"
 //! export VERISCAN_LIVE_TRACE="$VERISCAN_LIVE_OUT/run.log"
 //! cargo test --release --test live_film -- --ignored --nocapture 2>&1 | tee "$VERISCAN_LIVE_TRACE"
@@ -89,8 +91,8 @@ fn assert_busy_repaints(h: &App) {
     );
 }
 
-fn cancel_at_approach(h: &mut App, trace: &Path) {
-    let mut trace = BufReader::new(File::open(trace).expect("open the live genesys trace"));
+fn cancel_at_approach(h: &mut App, trace: &Path, marker: &str) {
+    let mut trace = BufReader::new(File::open(trace).expect("open the backend trace"));
     trace.seek(SeekFrom::End(0)).unwrap();
     click_footer(h, "Scan");
     h.step();
@@ -100,7 +102,7 @@ fn cancel_at_approach(h: &mut App, trace: &Path) {
     'approach: loop {
         while trace.read_line(&mut line).unwrap() > 0 {
             if line.ends_with('\n') {
-                if line.contains("scanner_g4050_film_wait_for_image") && line.contains(": start") {
+                if line.contains(marker) {
                     break 'approach;
                 }
                 line.clear();
@@ -109,7 +111,7 @@ fn cancel_at_approach(h: &mut App, trace: &Path) {
         assert!(ws(h).is_busy(), "scan ended before the approach");
         assert!(
             start.elapsed() < STEP_TIMEOUT,
-            "no approach marker in genesys trace"
+            "no approach marker in backend trace: {marker}"
         );
         h.step();
         std::thread::sleep(Duration::from_millis(10));
@@ -212,6 +214,9 @@ fn live_film_main_crop_sub_crops_one_pass() {
     let out = PathBuf::from(std::env::var_os("VERISCAN_LIVE_OUT").expect("set VERISCAN_LIVE_OUT"));
     let trace =
         PathBuf::from(std::env::var_os("VERISCAN_LIVE_TRACE").expect("set VERISCAN_LIVE_TRACE"));
+    let marker = std::env::var("VERISCAN_LIVE_APPROACH_MARKER")
+        .expect("set VERISCAN_LIVE_APPROACH_MARKER to a backend trace message");
+    assert!(!marker.trim().is_empty(), "the approach marker is empty");
     let dpi: f64 = std::env::var("VERISCAN_LIVE_DPI").map_or(1200.0, |v| v.parse().unwrap());
     std::fs::create_dir_all(&out).unwrap();
     let settings_path = out.join("settings.json");
@@ -258,7 +263,7 @@ fn live_film_main_crop_sub_crops_one_pass() {
         .iter()
         .find(|s| s.contains("Transparency"))
         .cloned()
-        .expect("Transparency source: load the patched backend with LD_LIBRARY_PATH");
+        .expect("the scanner's SANE backend must expose a Transparency source");
     h.state_mut().workspace_mut().set_source("Flatbed");
     wait(&mut h, "flatbed source", |ws| {
         ws.device.as_ref().unwrap().settings.source.as_deref() == Some("Flatbed")
@@ -382,7 +387,7 @@ fn live_film_main_crop_sub_crops_one_pass() {
     h.render().unwrap().save(out.join("02-crops.png")).unwrap();
 
     eprintln!("scan to cancel during approach:");
-    cancel_at_approach(&mut h, &trace);
+    cancel_at_approach(&mut h, &trace, &marker);
 
     eprintln!("recovery scan:");
     click_footer(&h, "Scan");

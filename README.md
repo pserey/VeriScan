@@ -17,23 +17,9 @@ Pass `--simulated` to try its workflow with a virtual scanner.
 
 ## Set up your scanner
 
-VeriScan uses the system SANE backend. Install `sane` on Arch. Connect and power on the scanner, then run `scanimage -L` as your normal user to check that SANE can see it. Run `./target/release/veriscan-probe` to list scanner options.
+VeriScan uses your system's SANE installation. Install your distribution's SANE package (`sane` on Arch), then connect and power on your scanner. Run `scanimage -L` as your normal user to check that SANE detects it. See the [SANE supported devices list](https://sane-project.gitlab.io/website/sane-mfgs.html) for compatibility information.
 
-The HP ScanJet G4050 offers Flatbed with stock Arch SANE 1.4.0-4. G4050 film scanning requires a patched `genesys` backend that exposes Transparency. The reviewed patch is available in [SANE merge request 1096](https://gitlab.com/sane-project/backends/-/merge_requests/1096) at revision `66cb88bc0484659edc18682874782bd4a9d657e2`.
-
-Follow the [SANE build instructions](https://gitlab.com/pserey/sane-backends/-/blob/66cb88bc0484659edc18682874782bd4a9d657e2/README) for that revision and install under a separate prefix. Point `LD_LIBRARY_PATH` at the directory containing that build's `libsane-genesys.so.1` for the VeriScan launch.
-
-```sh
-LD_LIBRARY_PATH=/path/to/patched/lib/sane ./target/release/veriscan
-```
-
-Keep the film calibration line clear across the full width, about 26 mm from the carriage's rest position. Keep the edge of any glass and tape out of this area. Preparing the scanner can take more than a minute, and the scanner may finish feeding and park before cancellation completes. Film negatives retain their original polarity.
-
-### Repeat film scans on the G4050
-
-Keep the scanner open in VeriScan between scans. The patched Genesys backend keeps the film lamp on for up to 15 minutes by default and skips warm-up if it has been lit for at least 60 seconds and is still on. Closing the scanner switches the lamp off.
-
-Genesys reuses film calibration at the same resolution and colour mode across different crops. A preview at the capture resolution can also supply that calibration. By default, calibration expires after 60 minutes. The backend saves the cache when the scanner closes and reads it on the first scan after reopening.
+Available sources, resolutions, and colour modes depend on the scanner and its installed backend. Run `./target/release/veriscan-probe` to list the options SANE reports. Film scanning requires a transparency source. VeriScan preserves the original polarity of film negatives.
 
 ## Use the keyboard
 
