@@ -215,3 +215,97 @@ mod tests {
         assert_eq!(format_bytes(49_800_000.0), "49.8 MB");
     }
 }
+
+/// What happened to an adjustment control this frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdjustEvent {
+    /// Slider drag or arrow key: apply at once.
+    Drag(f64),
+    /// A typed value was committed with Enter or by leaving the field.
+    Commit(f64),
+    /// The typed text is not a number.
+    Unreadable(String),
+}
+
+/// Label and a right-aligned editable value above a full-width slider, with
+/// a marker at the neutral value. Slider, keys, and typing all edit one
+/// setting.
+pub fn adjustment_slider(
+    ui: &mut Ui,
+    setting: crate::color::Setting,
+    value: f64,
+    buffer: &mut Option<String>,
+) -> Option<AdjustEvent> {
+    let t = tokens();
+    let (min, max) = setting.range();
+    let decimals = setting.decimals();
+    let mut event = None;
+    let field_id = ui.make_persistent_id(("adjust-value", setting.label()));
+    let label = ui
+        .horizontal(|ui| {
+            let label = ui.label(RichText::new(setting.label()).color(t.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let focused = ui.memory(|m| m.has_focus(field_id));
+                let mut text = if focused {
+                    buffer
+                        .get_or_insert_with(|| format!("{value:.decimals$}"))
+                        .clone()
+                } else {
+                    *buffer = None;
+                    format!("{value:.decimals$}")
+                };
+                let response = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .id(field_id)
+                            .desired_width(68.0)
+                            .align(egui::Align2::RIGHT_CENTER)
+                            .font(theme::mono()),
+                    )
+                    .labelled_by(label.id);
+                if response.has_focus() || response.lost_focus() {
+                    *buffer = Some(text.clone());
+                }
+                if response.lost_focus() {
+                    let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let typed = buffer.take().unwrap_or_default();
+                    if !cancelled {
+                        event = Some(match typed.trim().replace(',', ".").parse::<f64>() {
+                            Ok(v) => AdjustEvent::Commit(v),
+                            Err(_) => AdjustEvent::Unreadable(format!(
+                                "{} needs a number between {min} and {max}.",
+                                setting.label()
+                            )),
+                        });
+                    }
+                }
+            });
+            label
+        })
+        .inner;
+    let mut slider_value = value;
+    ui.spacing_mut().slider_width = ui.available_width() - 4.0;
+    let response = ui
+        .add(
+            egui::Slider::new(&mut slider_value, min..=max)
+                .show_value(false)
+                .smallest_positive(10f64.powi(-(decimals as i32))),
+        )
+        .labelled_by(label.id);
+    // The neutral marker sits just under the rail.
+    let rail = response
+        .rect
+        .shrink2(Vec2::new(response.rect.height() / 2.0, 0.0));
+    let x = rail.left() + ((setting.neutral() - min) / (max - min)) as f32 * rail.width();
+    ui.painter().line_segment(
+        [
+            egui::pos2(x, rail.bottom() - 2.0),
+            egui::pos2(x, rail.bottom() + 2.0),
+        ],
+        Stroke::new(1.5, t.muted_text),
+    );
+    if response.changed() && event.is_none() {
+        event = Some(AdjustEvent::Drag(slider_value));
+    }
+    event
+}

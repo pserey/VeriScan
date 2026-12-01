@@ -1,16 +1,18 @@
 //! The inspector: Input, Crop, Color, and Output panes.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui::{self, ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui};
 
-use super::components::{hint, invalid, option_row, section};
+use super::components::{AdjustEvent, adjustment_slider, hint, invalid, option_row, section};
 use super::theme::{GAP, tokens};
+use crate::color::Setting;
 use crate::crop::{Field, Preset};
 use crate::crop_set::Selected;
 use crate::export;
 use crate::scanner::{PreviewDpi, Resolutions, auto_preview_dpi};
-use crate::workspace::{CropTool, Workspace};
+use crate::workspace::{CropTool, ProfileState, View, Workspace};
 
 /// Stable pane identifiers, in inspector order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +51,11 @@ impl PaneId {
 pub struct InspectorState {
     pub active: PaneId,
     folder_text: Option<String>,
+    /// Text being typed into adjustment values, by setting label.
+    adjust_text: HashMap<&'static str, Option<String>>,
+    adjust_error: Option<String>,
+    profile_name: String,
+    profile_message: Option<Result<String, String>>,
 }
 
 pub fn show(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
@@ -70,7 +77,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
             match state.active {
                 PaneId::Input => input_pane(ui, ws),
                 PaneId::Crop => crop_pane(ui, ws),
-                PaneId::Color => color_pane(ui),
+                PaneId::Color => color_pane(ui, ws, state),
                 PaneId::Output => output_pane(ui, ws, state),
             }
         });
@@ -399,29 +406,234 @@ fn toggle(current: CropTool, tool: CropTool) -> CropTool {
     }
 }
 
-fn color_pane(ui: &mut Ui) {
-    section(ui, "Adjustments", |ui| {
-        hint(
-            ui,
-            "Colour adjustments arrive with session review in a later phase.",
-        );
+fn color_pane(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
+    let Some(channels) = ws.adjust_channels() else {
+        hint(ui, "Preview or scan to adjust colour.");
+        return;
+    };
+    let target = match ws.view {
+        View::Captured => {
+            let number = ws
+                .selected
+                .and_then(|id| ws.session.iter().position(|c| c.id == id))
+                .map_or(0, |i| i + 1);
+            format!("Adjusting item {number}. Other items keep their own settings.")
+        }
+        View::Preview => "Adjusting the preview. New scans start from these settings.".to_owned(),
+    };
+    ui.add_space(GAP / 2.0);
+    hint(ui, &target);
+    ui.add_space(GAP / 2.0);
+    ui.horizontal(|ui| {
+        if ui.button("Auto levels").clicked() {
+            ws.auto_levels();
+            state.adjust_error = None;
+        }
+        if ui.button("Reset").clicked() {
+            ws.reset_adjust();
+            state.adjust_error = None;
+        }
     });
+    // Shown near the top so it stays visible while the pane is scrolled.
+    if let Some(error) = &state.adjust_error {
+        invalid(ui, error);
+    }
+    let adjust = ws.active_adjust();
+    let groups: [(&str, &[Setting]); 3] = [
+        ("Levels", &[Setting::Black, Setting::White]),
+        ("Tone", &[Setting::Brightness, Setting::Gamma]),
+        (
+            "Colour",
+            &[
+                Setting::Red,
+                Setting::Green,
+                Setting::Blue,
+                Setting::Saturation,
+            ],
+        ),
+    ];
+    for (heading, settings) in groups {
+        if channels == 1 && settings.iter().all(|s| s.colour_only()) {
+            continue;
+        }
+        section(ui, heading, |ui| {
+            for setting in settings {
+                let buffer = state.adjust_text.entry(setting.label()).or_default();
+                match adjustment_slider(ui, *setting, adjust.get(*setting), buffer) {
+                    Some(AdjustEvent::Drag(v)) => {
+                        ws.drag_adjust(*setting, v);
+                        state.adjust_error = None;
+                    }
+                    Some(AdjustEvent::Commit(v)) => {
+                        state.adjust_error = ws.commit_adjust(*setting, v).err();
+                    }
+                    Some(AdjustEvent::Unreadable(message)) => state.adjust_error = Some(message),
+                    None => {}
+                }
+                ui.add_space(GAP / 2.0);
+            }
+        });
+    }
 }
 
 fn output_pane(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
+    let t = tokens();
+    let idle = !ws.is_busy();
+
+    section(ui, "Profile", |ui| {
+        let state_now = ws.profile_state();
+        let current = match &state_now {
+            ProfileState::None => "None".to_owned(),
+            ProfileState::Applied { name, .. } => name.clone(),
+            ProfileState::Custom { .. } => "Custom".to_owned(),
+        };
+        option_row(ui, "Profile", |ui| {
+            let profiles: Vec<(String, String)> = ws
+                .profiles()
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect();
+            ComboBox::from_id_salt("output.profile")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    if profiles.is_empty() {
+                        ui.label("No saved profiles");
+                    }
+                    for (id, name) in profiles {
+                        let selected =
+                            matches!(&state_now, ProfileState::Applied { id: a, .. } if *a == id);
+                        if ui.selectable_label(selected, name).clicked() {
+                            ws.apply_profile(&id);
+                            state.profile_message = None;
+                        }
+                    }
+                })
+                .response
+        });
+        if let ProfileState::Custom { name, .. } = &state_now {
+            hint(
+                ui,
+                &format!("Edited since applying \u{201c}{name}\u{201d}."),
+            );
+        }
+        option_row(ui, "Name", |ui| {
+            ui.add(
+                TextEdit::singleline(&mut state.profile_name)
+                    .id_salt("output.profile-name")
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Profile name"),
+            )
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Save profile").clicked() {
+                let name = state.profile_name.clone();
+                state.profile_message = Some(
+                    ws.save_profile(&name)
+                        .map(|()| format!("Saved \u{201c}{}\u{201d}.", name.trim())),
+                );
+            }
+            let applied = match &state_now {
+                ProfileState::Applied { id, name } | ProfileState::Custom { id, name } => {
+                    Some((id.clone(), name.clone()))
+                }
+                ProfileState::None => None,
+            };
+            ui.add_enabled_ui(applied.is_some(), |ui| {
+                ui.menu_button("Profile actions", |ui| {
+                    let Some((id, name)) = applied.clone() else {
+                        return;
+                    };
+                    if ui
+                        .button(format!("Update \u{201c}{name}\u{201d}"))
+                        .clicked()
+                    {
+                        state.profile_message = Some(
+                            ws.update_profile()
+                                .map(|()| format!("Updated \u{201c}{name}\u{201d}.")),
+                        );
+                        ui.close();
+                    }
+                    if ui.button("Rename to the name above").clicked() {
+                        let new = state.profile_name.clone();
+                        state.profile_message = Some(
+                            ws.rename_profile(&id, &new)
+                                .map(|()| format!("Renamed to \u{201c}{}\u{201d}.", new.trim())),
+                        );
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(format!("Delete \u{201c}{name}\u{201d}"))
+                        .clicked()
+                    {
+                        ws.delete_profile(&id);
+                        state.profile_message =
+                            Some(Ok(format!("Deleted \u{201c}{name}\u{201d}.")));
+                        ui.close();
+                    }
+                });
+            });
+        });
+        match &state.profile_message {
+            Some(Ok(text)) => hint(ui, text),
+            Some(Err(text)) => invalid(ui, text),
+            None => hint(
+                ui,
+                "Profiles store format, items, subfolder, and naming. Saving a profile writes no files.",
+            ),
+        }
+    });
+
     section(ui, "Format", |ui| {
-        option_row(ui, "Format", |ui| ui.label("TIFF"));
-        option_row(ui, "Items", |ui| ui.label("Selected item"));
-        if let Some(capture) = ws.selected_capture() {
+        ui.add_enabled_ui(idle, |ui| {
+            option_row(ui, "Format", |ui| {
+                ComboBox::from_id_salt("output.format")
+                    .selected_text(ws.export.format.label())
+                    .show_ui(ui, |ui| {
+                        for format in export::Format::ALL {
+                            ui.selectable_value(&mut ws.export.format, format, format.label());
+                        }
+                    })
+                    .response
+            });
+            let whole = ws.export.format.whole_session();
+            option_row(ui, "Items", |ui| {
+                if whole {
+                    ui.label("All items, one document")
+                } else {
+                    ComboBox::from_id_salt("output.scope")
+                        .selected_text(ws.export.scope.label())
+                        .show_ui(ui, |ui| {
+                            for scope in [export::Scope::Selected, export::Scope::All] {
+                                ui.selectable_value(&mut ws.export.scope, scope, scope.label());
+                            }
+                        })
+                        .response
+                }
+            });
+        });
+        let items = ws.export_items();
+        let has_16 = items.iter().any(|c| c.image.bits_per_channel() == 16);
+        if let Some(note) = ws.export.constraint(has_16) {
+            hint(ui, &note);
+        }
+        let count = items.len();
+        if ws.export.format == export::Format::Pdf && count > 0 {
             hint(
                 ui,
                 &format!(
-                    "Keeps the acquired {}-bit samples.",
-                    capture.image.bits_per_channel() * u32::from(capture.image.channels)
+                    "{count} page{} in session order, sized from each item's dpi.",
+                    if count == 1 { "" } else { "s" }
                 ),
+            );
+        } else if count > 1 {
+            hint(
+                ui,
+                &format!("Export writes {count} files, one per item, in session order."),
             );
         }
     });
+
     section(ui, "Destination", |ui| {
         let text = state
             .folder_text
@@ -440,17 +652,55 @@ fn output_pane(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
         if !valid {
             invalid(ui, "Enter an absolute folder path.");
         }
+        let mut create = ws.export.subfolder.is_some();
+        if ui.checkbox(&mut create, "Create subfolder").changed() {
+            ws.export.subfolder = create.then(|| "exports".to_owned());
+        }
+        if let Some(sub) = &mut ws.export.subfolder {
+            option_row(ui, "Subfolder", |ui| {
+                ui.add(
+                    TextEdit::singleline(sub)
+                        .id_salt("output.subfolder")
+                        .desired_width(f32::INFINITY),
+                )
+            });
+        }
     });
+
     section(ui, "Naming", |ui| {
-        option_row(ui, "Names", |ui| ui.label("Automatic"));
-        let next =
-            export::automatic_name(&ws.base_folder, chrono::Local::now().date_naive(), "tif");
-        if let Some(name) = next.file_name() {
-            ui.label(
-                RichText::new(format!("Next: {}", name.to_string_lossy()))
-                    .small()
-                    .color(tokens().muted_text),
-            );
+        let custom = matches!(ws.export.naming, export::Naming::Custom(_));
+        ui.horizontal(|ui| {
+            if ui.radio(!custom, "Automatic").clicked() {
+                ws.export.naming = export::Naming::Automatic;
+            }
+            if ui.radio(custom, "Custom").clicked() && !custom {
+                ws.export.naming = export::Naming::Custom("Scan".into());
+            }
+        });
+        if let export::Naming::Custom(prefix) = &mut ws.export.naming {
+            option_row(ui, "Name", |ui| {
+                ui.add(
+                    TextEdit::singleline(prefix)
+                        .id_salt("output.custom-name")
+                        .desired_width(f32::INFINITY),
+                )
+            });
+        }
+        match ws.export.validate() {
+            Err(error) => invalid(ui, &error),
+            Ok(()) => {
+                let date = chrono::Local::now().date_naive();
+                if let Some(next) = ws.export.preview_name(&ws.base_folder, date) {
+                    let shown = next
+                        .strip_prefix(&ws.base_folder)
+                        .map_or_else(|_| next.display().to_string(), |p| p.display().to_string());
+                    ui.label(
+                        RichText::new(format!("Next: {shown}"))
+                            .small()
+                            .color(t.muted_text),
+                    );
+                }
+            }
         }
     });
     if ws.session.is_empty() {

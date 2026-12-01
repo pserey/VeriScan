@@ -23,6 +23,16 @@ pub struct VeriScanApp {
     canvas: CanvasState,
     textures: Textures,
     inspector: InspectorState,
+    confirm: Option<Confirm>,
+    /// The user confirmed closing with unexported captures.
+    allow_close: bool,
+}
+
+/// A question that must be answered before continuing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirm {
+    NewSession,
+    Close,
 }
 
 impl VeriScanApp {
@@ -32,6 +42,8 @@ impl VeriScanApp {
             canvas: CanvasState::default(),
             textures: Textures::default(),
             inspector: InspectorState::default(),
+            confirm: None,
+            allow_close: false,
         }
     }
 }
@@ -43,6 +55,88 @@ impl VeriScanApp {
 
     pub fn workspace_mut(&mut self) -> &mut Workspace {
         &mut self.ws
+    }
+
+    /// The open confirmation, if any.
+    pub fn confirmation(&self) -> Option<Confirm> {
+        self.confirm
+    }
+
+    /// Asks before clearing a session that has captures.
+    pub fn request_new_session(&mut self) {
+        if self.ws.session.is_empty() {
+            self.ws.new_session();
+        } else {
+            self.confirm = Some(Confirm::NewSession);
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = self.confirm else { return };
+        let t = tokens();
+        let unexported = self.ws.unexported_count();
+        let count = self.ws.session.len();
+        let (title, body, go) = match confirm {
+            Confirm::NewSession => (
+                "Start a new session?",
+                if unexported > 0 {
+                    format!(
+                        "This removes {count} item{} from the session. {unexported} {} not been exported.",
+                        plural(count),
+                        if unexported == 1 { "has" } else { "have" }
+                    )
+                } else {
+                    format!(
+                        "This removes {count} item{} from the session. Exported files are kept.",
+                        plural(count)
+                    )
+                },
+                "New session",
+            ),
+            Confirm::Close => (
+                "Close VeriScan?",
+                format!(
+                    "{unexported} item{} not exported yet, or changed since the last export. Closing discards {}.",
+                    plural(unexported),
+                    if unexported == 1 { "it" } else { "them" },
+                ),
+                "Close without exporting",
+            ),
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.label(RichText::new(title).heading().strong());
+            ui.add_space(6.0);
+            ui.label(RichText::new(body).color(t.text));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let keep = ui.button("Keep working");
+                if ui.button(go).clicked() {
+                    answer = Some(true);
+                }
+                if keep.clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    answer = Some(false);
+                }
+                if ui.memory(|m| m.focused().is_none()) {
+                    keep.request_focus();
+                }
+            });
+        });
+        match answer {
+            Some(true) => {
+                self.confirm = None;
+                match confirm {
+                    Confirm::NewSession => self.ws.new_session(),
+                    Confirm::Close => {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
     }
 
     /// The canvas viewport from the last frame, for tests and tools.
@@ -59,6 +153,14 @@ impl eframe::App for VeriScanApp {
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
                 self.ws.cancel();
             }
+        }
+        if ui.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.ws.unexported_count() > 0
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(Confirm::Close);
         }
         let ids: Vec<u64> = self.ws.session.iter().map(|c| c.id).collect();
         self.textures.retain(&ids);
@@ -79,13 +181,17 @@ impl eframe::App for VeriScanApp {
             )
             .show(ui, |ui| footer(ui, &mut self.ws, self.inspector.active));
         if !self.ws.session.is_empty() {
-            egui::Panel::bottom("thumbnails")
+            let request = egui::Panel::bottom("thumbnails")
                 .frame(
                     Frame::NONE
                         .fill(t.window)
                         .inner_margin(Margin::symmetric(14, 8)),
                 )
-                .show(ui, |ui| thumbnails(ui, &mut self.ws, &mut self.textures));
+                .show(ui, |ui| thumbnails(ui, &mut self.ws, &mut self.textures))
+                .inner;
+            if request == Some(SessionRequest::NewSession) {
+                self.request_new_session();
+            }
         }
 
         let narrow = ui.available_width() < CANVAS_MIN + INSPECTOR_MIN;
@@ -114,6 +220,8 @@ impl eframe::App for VeriScanApp {
             .show(ui, |ui| {
                 canvas::show(ui, &mut self.ws, &mut self.textures, &mut self.canvas);
             });
+        let ctx = ui.ctx().clone();
+        self.confirm_dialog(&ctx);
     }
 }
 
@@ -174,64 +282,212 @@ fn device_bar(ui: &mut Ui, ws: &mut Workspace) {
     });
 }
 
-fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) {
+/// What the session strip asks the shell to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionRequest {
+    NewSession,
+}
+
+fn thumbnail_id(id: u64) -> egui::Id {
+    egui::Id::unique(("session-item", id))
+}
+
+fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Option<SessionRequest> {
     let t = tokens();
-    egui::ScrollArea::horizontal()
-        .id_salt("thumbnails")
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Session").color(t.muted_text));
-                let captures: Vec<_> = ws.session.iter().map(|c| (c.id, c.image.clone())).collect();
-                for (index, (id, image)) in captures.into_iter().enumerate() {
-                    let texture = textures.thumbnail(ui.ctx(), id, &image);
-                    let selected = ws.selected == Some(id) && ws.view == View::Captured;
-                    let size = Vec2::new(72.0, 56.0);
-                    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::Role::ListBoxOption,
-                            true,
-                            selected,
-                            format!("Item {}", index + 1),
-                        )
+    let mut request = None;
+    let mut focus_next: Option<u64> = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Session").color(t.muted_text));
+        // Controls stay on the right, away from Preview, Scan, and Export.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let idle = !ws.is_busy();
+            if ui
+                .add_enabled(idle, egui::Button::new("New session"))
+                .on_hover_text("Clear the session")
+                .clicked()
+            {
+                request = Some(SessionRequest::NewSession);
+            }
+            ui.separator();
+            let selected = ws
+                .selected_capture()
+                .map(|c| c.id)
+                .filter(|_| ws.view == View::Captured);
+            let position = selected.and_then(|id| ws.session.iter().position(|c| c.id == id));
+            let last = ws.session.len().saturating_sub(1);
+            if ui
+                .add_enabled(idle && selected.is_some(), egui::Button::new("Remove"))
+                .on_hover_text("Remove the selected item (Delete)")
+                .clicked()
+                && let Some(id) = selected
+            {
+                ws.remove_capture(id);
+            }
+            if ui
+                .add_enabled(
+                    idle && position.is_some_and(|p| p < last),
+                    egui::Button::new("Move right"),
+                )
+                .on_hover_text("Alt+Right")
+                .clicked()
+                && let Some(id) = selected
+            {
+                ws.move_capture(id, 1);
+            }
+            if ui
+                .add_enabled(
+                    idle && position.is_some_and(|p| p > 0),
+                    egui::Button::new("Move left"),
+                )
+                .on_hover_text("Alt+Left")
+                .clicked()
+                && let Some(id) = selected
+            {
+                ws.move_capture(id, -1);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("thumbnails")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let captures: Vec<_> = ws.session.clone();
+                            for (index, capture) in captures.iter().enumerate() {
+                                let id = capture.id;
+                                let texture = textures.thumbnail(ui.ctx(), capture);
+                                let selected = ws.selected == Some(id) && ws.view == View::Captured;
+                                let size = Vec2::new(72.0, 56.0);
+                                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                                let response = ui.interact(rect, thumbnail_id(id), Sense::click());
+                                let pending = if capture.exported {
+                                    ""
+                                } else {
+                                    ", not exported"
+                                };
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::ListBoxOption,
+                                        true,
+                                        selected,
+                                        format!("Item {}{pending}", index + 1),
+                                    )
+                                });
+                                let painter = ui.painter();
+                                painter.rect_filled(rect, CornerRadius::same(3), t.panel);
+                                let [w, h] = texture.size();
+                                let scale = ((rect.width() - 8.0) / w as f32)
+                                    .min((rect.height() - 8.0) / h as f32);
+                                let image_rect = egui::Rect::from_center_size(
+                                    rect.center(),
+                                    Vec2::new(w as f32, h as f32) * scale,
+                                );
+                                painter.image(
+                                    texture.id(),
+                                    image_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                                let outline = if selected {
+                                    Stroke::new(2.0, t.accent)
+                                } else {
+                                    Stroke::new(1.0, t.divider)
+                                };
+                                painter.rect_stroke(
+                                    rect,
+                                    CornerRadius::same(3),
+                                    outline,
+                                    StrokeKind::Inside,
+                                );
+                                let label = (index + 1).to_string();
+                                let galley = painter.layout_no_wrap(
+                                    label,
+                                    theme::small(),
+                                    if selected { t.on_accent } else { t.text },
+                                );
+                                let tag = egui::Rect::from_min_size(
+                                    rect.left_top() + Vec2::new(3.0, 3.0),
+                                    galley.size() + Vec2::new(6.0, 2.0),
+                                );
+                                painter.rect_filled(
+                                    tag,
+                                    2.0,
+                                    if selected {
+                                        t.accent
+                                    } else {
+                                        t.window.gamma_multiply(0.9)
+                                    },
+                                );
+                                painter.galley(tag.min + Vec2::new(3.0, 1.0), galley, t.text);
+                                if !capture.exported {
+                                    // A small dot marks items with changes to export.
+                                    painter.circle_filled(
+                                        rect.right_top() + Vec2::new(-7.0, 7.0),
+                                        3.0,
+                                        t.warning,
+                                    );
+                                }
+                                if response.has_focus() {
+                                    focus_ring(ui, rect);
+                                    ui.memory_mut(|m| {
+                                        m.set_focus_lock_filter(
+                                            response.id,
+                                            egui::EventFilter {
+                                                horizontal_arrows: true,
+                                                ..Default::default()
+                                            },
+                                        )
+                                    });
+                                    let (alt_left, alt_right, left, right, delete) =
+                                        ui.input_mut(|i| {
+                                            (
+                                                i.consume_key(egui::Modifiers::ALT, Key::ArrowLeft),
+                                                i.consume_key(
+                                                    egui::Modifiers::ALT,
+                                                    Key::ArrowRight,
+                                                ),
+                                                i.consume_key(
+                                                    egui::Modifiers::NONE,
+                                                    Key::ArrowLeft,
+                                                ),
+                                                i.consume_key(
+                                                    egui::Modifiers::NONE,
+                                                    Key::ArrowRight,
+                                                ),
+                                                i.consume_key(egui::Modifiers::NONE, Key::Delete),
+                                            )
+                                        });
+                                    if !ws.is_busy() {
+                                        if alt_left || alt_right {
+                                            ws.select_capture(id);
+                                            ws.move_capture(id, if alt_left { -1 } else { 1 });
+                                            focus_next = Some(id);
+                                        } else if left || right {
+                                            ws.select_capture(id);
+                                            ws.select_neighbour(if left { -1 } else { 1 });
+                                            focus_next = ws.selected;
+                                        } else if delete {
+                                            ws.select_capture(id);
+                                            ws.remove_capture(id);
+                                            focus_next = ws.selected;
+                                        }
+                                    }
+                                }
+                                if response.clicked() {
+                                    response.request_focus();
+                                    ws.select_capture(id);
+                                }
+                            }
+                        });
                     });
-                    let painter = ui.painter();
-                    painter.rect_filled(rect, CornerRadius::same(3), t.panel);
-                    let [w, h] = texture.size();
-                    let scale =
-                        ((rect.width() - 8.0) / w as f32).min((rect.height() - 8.0) / h as f32);
-                    let image_rect = egui::Rect::from_center_size(
-                        rect.center(),
-                        Vec2::new(w as f32, h as f32) * scale,
-                    );
-                    painter.image(
-                        texture.id(),
-                        image_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-                    let outline = if selected {
-                        Stroke::new(2.0, t.accent)
-                    } else {
-                        Stroke::new(1.0, t.divider)
-                    };
-                    painter.rect_stroke(rect, CornerRadius::same(3), outline, StrokeKind::Inside);
-                    painter.text(
-                        rect.left_top() + Vec2::new(4.0, 2.0),
-                        egui::Align2::LEFT_TOP,
-                        (index + 1).to_string(),
-                        theme::small(),
-                        if selected { t.accent } else { t.text },
-                    );
-                    if response.has_focus() {
-                        focus_ring(ui, rect);
-                    }
-                    if response.clicked() {
-                        ws.select_capture(id);
-                    }
-                }
             });
         });
+    });
+    if let Some(id) = focus_next {
+        ui.memory_mut(|m| m.request_focus(thumbnail_id(id)));
+    }
+    request
 }
 
 /// Output size for the next capture, or the selected item's metadata.
@@ -376,4 +632,8 @@ fn footer_actions(ui: &mut Ui, ws: &mut Workspace, active_pane: PaneId) {
             ws.cancel();
         }
     }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }

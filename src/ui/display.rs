@@ -1,8 +1,10 @@
-//! Display copies of scans: 8-bit RGB, downsampled to fit the renderer.
-//! Original samples are never modified, so export keeps full precision.
+//! Display copies of scans: 8-bit RGB, downsampled to fit the renderer,
+//! with the item's colour adjustments applied through the same pipeline as
+//! export. Original samples are never modified.
 
 use eframe::egui::ColorImage;
 
+use crate::color::{Adjustments, Pipeline};
 use crate::scanner::{Samples, ScanImage};
 
 /// Largest texture side used for a display image.
@@ -13,6 +15,13 @@ pub const THUMBNAIL_MAX_SIDE: usize = 96;
 /// An 8-bit RGB copy whose longest side is at most `max_side`, sampled with
 /// an integer step so pixels stay square.
 pub fn color_image(image: &ScanImage, max_side: usize) -> ColorImage {
+    adjusted_image(image, max_side, &Adjustments::default())
+}
+
+/// Like `color_image`, with `adjust` applied.
+pub fn adjusted_image(image: &ScanImage, max_side: usize, adjust: &Adjustments) -> ColorImage {
+    let pipeline: Option<Pipeline> =
+        (!adjust.is_identity()).then(|| adjust.pipeline_for(image.channels));
     let (width, height) = (image.width as usize, image.height as usize);
     let longest = width.max(height).max(1);
     let step = longest.div_ceil(max_side.max(1)).max(1);
@@ -24,13 +33,31 @@ pub fn color_image(image: &ScanImage, max_side: usize) -> ColorImage {
         for ox in 0..out_w {
             let x = (ox * step).min(width.saturating_sub(1));
             let base = (y * width + x) * channels;
-            let sample = |c: usize| -> u8 {
+            let wide = |c: usize| -> u16 {
                 match &image.samples {
-                    Samples::Eight(data) => data.get(base + c).copied().unwrap_or(0),
-                    Samples::Sixteen(data) => (data.get(base + c).copied().unwrap_or(0) >> 8) as u8,
+                    Samples::Eight(data) => {
+                        u16::from(data.get(base + c).copied().unwrap_or(0)) * 257
+                    }
+                    Samples::Sixteen(data) => data.get(base + c).copied().unwrap_or(0),
                 }
             };
-            if channels == 1 {
+            let sample = |c: usize| -> u8 { (wide(c) >> 8) as u8 };
+            if let Some(pipeline) = &pipeline {
+                let input = [
+                    wide(0),
+                    wide(channels.min(2) - 1),
+                    wide(channels.min(3) - 1),
+                ];
+                let mut out = [0f32; 3];
+                pipeline.pixel(&input[..channels.min(3)], &mut out[..channels.min(3)]);
+                let byte = |v: f32| (v * 255.0).round() as u8;
+                if channels == 1 {
+                    let v = byte(out[0]);
+                    rgb.extend_from_slice(&[v, v, v]);
+                } else {
+                    rgb.extend_from_slice(&[byte(out[0]), byte(out[1]), byte(out[2])]);
+                }
+            } else if channels == 1 {
                 let v = sample(0);
                 rgb.extend_from_slice(&[v, v, v]);
             } else {

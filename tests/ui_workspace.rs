@@ -147,7 +147,10 @@ fn workspace_ui_preview_crop_scan_export_at_reference_size() {
     assert_eq!(ws.view, View::Captured);
     let acquired = control.acquisitions().pop().unwrap();
     assert!((acquired.area.width - nudged.width).abs() < 1e-6);
-    assert!(h.query_by_label("Item 1").is_some(), "session thumbnail");
+    assert!(
+        h.query_by_label_contains("Item 1").is_some(),
+        "session thumbnail"
+    );
     shot(&mut h, "06-captured");
 
     let dir = std::env::temp_dir().join(format!("veriscan-ui-export-{}", std::process::id()));
@@ -304,7 +307,153 @@ fn sub_crop_ui_film_strip_one_scan_three_items() {
     assert!(ws.notice.is_none(), "{:?}", ws.notice);
     assert_eq!(ws.session.len(), 3);
     for label in ["Item 1", "Item 2", "Item 3"] {
-        assert!(h.query_by_label(label).is_some(), "{label}");
+        assert!(h.query_by_label_contains(label).is_some(), "{label}");
     }
     shot(&mut h, "11-film-captured");
+}
+
+fn input_named<'a>(h: &'a Harness<'_, VeriScanApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    h.get(
+        egui_kittest::kittest::By::new()
+            .label(label)
+            .role(egui::accesskit::Role::TextInput),
+    )
+}
+
+/// Replaces the text of a field and commits it with Enter.
+fn type_into(h: &mut Harness<'_, VeriScanApp>, label: &str, text: &str) {
+    input_named(h, label).focus();
+    h.step();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.step();
+    input_named(h, label).type_text(text);
+    h.step();
+    h.key_press(Key::Enter);
+    h.step();
+}
+
+#[test]
+fn session_ui_colour_reorder_export_profile_and_confirmations() {
+    let (mut h, control) = harness(REFERENCE, 1.0);
+    let base = std::env::temp_dir().join(format!("veriscan-ui-phase4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    h.state_mut().workspace_mut().base_folder = base.clone();
+    wait(&mut h, |ws| !ws.discovering);
+    h.get_by_label("Open Simulated flatbed").click();
+    wait(&mut h, |ws| ws.device.is_some());
+    click_footer(&h, "Preview");
+    wait(&mut h, |ws| ws.preview.is_some() && !ws.is_busy());
+    for _ in 0..3 {
+        click_footer(&h, "Scan");
+        h.step();
+        wait(&mut h, |ws| !ws.is_busy());
+    }
+    let ids: Vec<u64> = h.state().workspace().session.iter().map(|c| c.id).collect();
+    assert_eq!(ids.len(), 3);
+
+    // Colour: item 1 gets a typed gamma; item 2 keeps its own settings.
+    h.get_by_label_contains("Item 1").click();
+    h.step();
+    h.get_by_label("Color").click();
+    h.step();
+    type_into(&mut h, "Gamma", "1.8");
+    let ws = h.state().workspace();
+    assert_eq!(ws.session[0].adjust.gamma, 1.8, "typed value committed");
+    assert_eq!(ws.session[1].adjust.gamma, 1.0);
+    // An invalid commit is rejected with a reason and changes nothing.
+    type_into(&mut h, "Black point", "250");
+    type_into(&mut h, "White point", "100");
+    assert!(h.query_by_label_contains("above the black point").is_some());
+    assert_eq!(h.state().workspace().session[0].adjust.white, 255.0);
+    type_into(&mut h, "Black point", "0");
+    shot(&mut h, "12-color-pane");
+    h.get_by_label_contains("Item 2").click();
+    h.step();
+    assert_eq!(h.state().workspace().active_adjust().gamma, 1.0);
+
+    // Reorder with the keyboard: Alt+Left on item 2 makes it first.
+    h.get_by_label_contains("Item 2").focus();
+    h.step();
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+    h.step();
+    h.step();
+    let order: Vec<u64> = h.state().workspace().session.iter().map(|c| c.id).collect();
+    assert_eq!(order, [ids[1], ids[0], ids[2]]);
+
+    // Output: PDF of the whole session into a profile subfolder.
+    h.get_by_label("Output").click();
+    h.step();
+    {
+        let ws = h.state_mut().workspace_mut();
+        ws.export.format = veriscan::export::Format::Pdf;
+        ws.export.subfolder = Some("exports".into());
+    }
+    h.step();
+    type_into(&mut h, "Name", "Session PDF");
+    h.get_by_label("Save profile").click();
+    h.step();
+    assert!(h.query_by_label_contains("Saved “Session PDF”").is_some());
+    assert!(
+        !base.join("exports").exists(),
+        "saving a profile writes no files"
+    );
+    assert!(matches!(
+        h.state().workspace().profile_state(),
+        veriscan::workspace::ProfileState::Applied { ref name, .. } if name == "Session PDF"
+    ));
+    h.step();
+    shot(&mut h, "13-output-pane");
+    let acquisitions = control.acquisitions().len();
+    click_footer(&h, "Export");
+    h.step();
+    wait(&mut h, |ws| !ws.is_busy());
+    let pdf = h.state().workspace().session[0].saved_to.clone().unwrap();
+    assert!(pdf.starts_with(base.join("exports")) && pdf.extension().unwrap() == "pdf");
+    assert_eq!(
+        control.acquisitions().len(),
+        acquisitions,
+        "export starts no device job"
+    );
+    shot(&mut h, "14-exported-pdf");
+
+    // A colour change marks the item again, and closing asks first.
+    h.get_by_label_contains("Item 3").click();
+    h.step();
+    h.get_by_label("Color").click();
+    h.step();
+    type_into(&mut h, "Brightness", "20");
+    assert_eq!(h.state().workspace().unexported_count(), 1);
+    h.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    h.step();
+    let cancelled = h
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(cancelled, "close held for confirmation");
+    h.step();
+    assert!(h.query_by_label("Close VeriScan?").is_some());
+    shot(&mut h, "15-close-confirm");
+    h.get_by_label("Keep working").click();
+    h.step();
+    assert!(h.state().confirmation().is_none());
+
+    // New session asks while there are captures, then clears.
+    h.get_by_label("New session").click();
+    h.step();
+    assert!(h.query_by_label("Start a new session?").is_some());
+    // The dialog's button, above the session strip's.
+    h.query_all_by_label("New session")
+        .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .unwrap()
+        .click();
+    h.step();
+    h.step();
+    assert!(h.state().workspace().session.is_empty());
+    std::fs::remove_dir_all(&base).unwrap();
 }

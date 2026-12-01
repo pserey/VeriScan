@@ -9,60 +9,72 @@ use eframe::egui::{
 };
 
 use super::components::{ButtonState, action_button, focus_ring, hint};
-use super::display::{DISPLAY_MAX_SIDE, THUMBNAIL_MAX_SIDE, color_image};
+use super::display::{DISPLAY_MAX_SIDE, THUMBNAIL_MAX_SIDE, adjusted_image};
 use super::theme::{self, tokens};
 use crate::crop::{self, HANDLE_HIT, Handle, Viewport};
 use crate::crop_set::{CropSet, Selected};
 use crate::scanner::{Area, ScanImage};
-use crate::workspace::{CropTool, View, Workspace};
+use crate::workspace::{Capture, CropTool, View, Workspace};
 
-/// GPU textures for the preview and captures, rebuilt only when they change.
+/// GPU textures for the preview and captures, rebuilt only when the image
+/// or its adjustments change.
 #[derive(Default)]
 pub struct Textures {
-    preview: Option<(u64, TextureHandle)>,
-    captures: HashMap<u64, TextureHandle>,
-    thumbnails: HashMap<u64, TextureHandle>,
+    preview: Option<((u64, u64), TextureHandle)>,
+    captures: HashMap<u64, (u64, TextureHandle)>,
+    thumbnails: HashMap<u64, (u64, TextureHandle)>,
 }
 
 fn max_side(ctx: &egui::Context) -> usize {
     ctx.input(|i| i.max_texture_side).min(DISPLAY_MAX_SIDE)
 }
 
+fn cached(
+    cache: &mut HashMap<u64, (u64, TextureHandle)>,
+    ctx: &egui::Context,
+    name: &str,
+    capture: &Capture,
+    side: usize,
+) -> TextureHandle {
+    match cache.get(&capture.id) {
+        Some((revision, texture)) if *revision == capture.revision => texture.clone(),
+        _ => {
+            let texture = ctx.load_texture(
+                format!("{name}-{}", capture.id),
+                adjusted_image(&capture.image, side, &capture.adjust),
+                TextureOptions::LINEAR,
+            );
+            cache.insert(capture.id, (capture.revision, texture.clone()));
+            texture
+        }
+    }
+}
+
 impl Textures {
     fn preview(&mut self, ctx: &egui::Context, ws: &Workspace) -> Option<TextureHandle> {
         let preview = ws.preview.as_ref()?;
-        if self.preview.as_ref().map(|(rev, _)| *rev) != Some(preview.revision) {
-            let image = color_image(&preview.image, max_side(ctx));
+        let key = (preview.revision, ws.preview_adjust_revision);
+        if self.preview.as_ref().map(|(k, _)| *k) != Some(key) {
+            let image = adjusted_image(&preview.image, max_side(ctx), &ws.preview_adjust);
             let texture = ctx.load_texture("preview", image, TextureOptions::LINEAR);
-            self.preview = Some((preview.revision, texture));
+            self.preview = Some((key, texture));
         }
         self.preview.as_ref().map(|(_, t)| t.clone())
     }
 
-    fn capture(&mut self, ctx: &egui::Context, id: u64, image: &ScanImage) -> TextureHandle {
-        self.captures
-            .entry(id)
-            .or_insert_with(|| {
-                ctx.load_texture(
-                    format!("capture-{id}"),
-                    color_image(image, max_side(ctx)),
-                    TextureOptions::LINEAR,
-                )
-            })
-            .clone()
+    fn capture(&mut self, ctx: &egui::Context, capture: &Capture) -> TextureHandle {
+        let side = max_side(ctx);
+        cached(&mut self.captures, ctx, "capture", capture, side)
     }
 
-    pub fn thumbnail(&mut self, ctx: &egui::Context, id: u64, image: &ScanImage) -> TextureHandle {
-        self.thumbnails
-            .entry(id)
-            .or_insert_with(|| {
-                ctx.load_texture(
-                    format!("thumbnail-{id}"),
-                    color_image(image, THUMBNAIL_MAX_SIDE),
-                    TextureOptions::LINEAR,
-                )
-            })
-            .clone()
+    pub fn thumbnail(&mut self, ctx: &egui::Context, capture: &Capture) -> TextureHandle {
+        cached(
+            &mut self.thumbnails,
+            ctx,
+            "thumbnail",
+            capture,
+            THUMBNAIL_MAX_SIDE,
+        )
     }
 
     /// Drops textures for captures that left the session.
@@ -202,9 +214,7 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
     ));
     let texture = match ws.view {
         View::Preview => textures.preview(ui.ctx(), ws),
-        View::Captured => ws
-            .selected_capture()
-            .map(|c| textures.capture(ui.ctx(), c.id, &c.image)),
+        View::Captured => ws.selected_capture().map(|c| textures.capture(ui.ctx(), c)),
     };
     match &texture {
         Some(texture) => {
