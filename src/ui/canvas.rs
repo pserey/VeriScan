@@ -15,13 +15,14 @@ use super::theme::{self, tokens};
 use crate::crop::{self, HANDLE_HIT, Handle, Viewport};
 use crate::crop_set::{CropSet, Selected};
 use crate::scanner::{Area, ScanImage};
-use crate::workspace::{Capture, CropTool, View, Workspace};
+use crate::workspace::{Capture, CropTool, LiveImage, View, Workspace};
 
 /// GPU textures for the preview and captures, rebuilt only when the image
 /// or its adjustments change.
 #[derive(Default)]
 pub struct Textures {
     preview: Option<((u64, u64), TextureHandle)>,
+    live: Option<(u64, TextureHandle)>,
     captures: HashMap<u64, (u64, TextureHandle)>,
     thumbnails: HashMap<u64, (u64, TextureHandle)>,
 }
@@ -52,6 +53,24 @@ fn cached(
 }
 
 impl Textures {
+    fn live(&mut self, ctx: &egui::Context, image: &LiveImage) -> &TextureHandle {
+        let pixels = || {
+            let scan = &image.scan;
+            egui::ColorImage::from_rgb([scan.width, scan.height], &scan.rgb)
+        };
+        let (revision, texture) = self.live.get_or_insert_with(|| {
+            (
+                image.revision,
+                ctx.load_texture("live scan", pixels(), TextureOptions::LINEAR),
+            )
+        });
+        if *revision != image.revision {
+            texture.set(pixels(), TextureOptions::LINEAR);
+            *revision = image.revision;
+        }
+        texture
+    }
+
     fn preview(&mut self, ctx: &egui::Context, ws: &Workspace) -> Option<TextureHandle> {
         let preview = ws.preview.as_ref()?;
         let key = (preview.revision, ws.preview_adjust_revision);
@@ -171,6 +190,14 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
     toolbar(ui, ws, state);
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0.0, tokens().matte);
+    if let Some(image) = &ws.live_image {
+        state.viewport = None;
+        state.drag = None;
+        state.draft = None;
+        draw_live(ui, rect, textures, image);
+        return;
+    }
+    textures.live = None;
     let Some((bounds, _)) = view_frame(ws) else {
         state.viewport = None;
         empty_state(ui, ws, rect);
@@ -275,32 +302,75 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
     }
 }
 
+fn draw_live(ui: &mut Ui, canvas: Rect, textures: &mut Textures, image: &LiveImage) {
+    let label = match image.view {
+        View::Preview => "Live preview canvas",
+        View::Captured => "Live capture canvas",
+    };
+    ui.interact(canvas, ui.scope_id().with("live-canvas"), Sense::hover())
+        .widget_info(|| WidgetInfo::labeled(Role::Image, true, label));
+
+    let scan = &image.scan;
+    let bounds = Area {
+        x: 0.0,
+        y: 0.0,
+        width: scan.width as f64,
+        height: scan.expected_height as f64,
+    };
+    let view = Viewport {
+        canvas,
+        bounds,
+        zoom: Viewport::fit_zoom(canvas, bounds),
+        pan: Vec2::ZERO,
+    };
+    let full = view.area_rect(bounds);
+    let received = view.area_rect(Area {
+        height: scan.height as f64,
+        ..bounds
+    });
+    let painter = ui.painter_at(canvas);
+    painter.rect_filled(full, 0.0, tokens().window);
+    painter.image(
+        textures.live(ui.ctx(), image).id(),
+        received,
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    painter.rect_stroke(
+        full,
+        0.0,
+        Stroke::new(1.0, tokens().divider),
+        StrokeKind::Inside,
+    );
+}
+
 fn toolbar(ui: &mut Ui, ws: &mut Workspace, state: &mut CanvasState) {
     egui::Frame::NONE
         .fill(tokens().window)
         .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let has_captures = !ws.session.is_empty();
+                let live = ws.live_image.as_ref().map(|image| image.view);
+                let view = live.unwrap_or(ws.view);
                 if ui
-                    .add(egui::Button::selectable(
-                        ws.view == View::Preview,
-                        "Preview",
-                    ))
+                    .add_enabled(
+                        live.is_none(),
+                        egui::Button::selectable(view == View::Preview, "Preview"),
+                    )
                     .on_hover_text("The next capture")
                     .clicked()
                 {
                     ws.view = View::Preview;
                 }
                 let captured = ui.add_enabled(
-                    has_captures,
-                    egui::Button::selectable(ws.view == View::Captured, "Captured"),
+                    live.is_none() && !ws.session.is_empty(),
+                    egui::Button::selectable(view == View::Captured, "Captured"),
                 );
                 if captured.clicked() {
                     ws.view = View::Captured;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let frame = view_frame(ws);
+                    let frame = if live.is_none() { view_frame(ws) } else { None };
                     let actual =
                         frame.map(|(_, dpi)| (dpi / 25.4) as f32 / ui.ctx().pixels_per_point());
                     if ui

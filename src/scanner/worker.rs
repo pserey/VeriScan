@@ -5,8 +5,9 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::backend::{AcquireObserver, Backend, FrameParams, Session};
+use super::backend::{AcquireObserver, Backend, FrameParams, RawFrame, Session};
 use super::decode::decode;
+use super::live::{self, LiveScan};
 use super::policy::{self, BR_X, BR_Y, DEPTH, PREVIEW, RESOLUTION, SOURCE, TL_X, TL_Y};
 use super::types::{
     Area, Capabilities, DeviceSummary, JobId, JobKind, JobOutcome, OptionValue, Phase, PreviewDpi,
@@ -84,6 +85,8 @@ pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 pub(crate) struct Shared {
     events: Sender<Event>,
     waker: Option<Waker>,
+    /// Keep only the latest display image if the UI falls behind.
+    live_scan: Mutex<Option<(JobId, LiveScan)>>,
     /// The job currently owning the scanner; guarded so a Cancelling event
     /// can never follow the job's Finished event.
     active: Mutex<Option<JobId>>,
@@ -95,6 +98,7 @@ impl Shared {
         Self {
             events,
             waker,
+            live_scan: Mutex::new(None),
             active: Mutex::new(None),
             cancel: AtomicU64::new(0),
         }
@@ -103,9 +107,25 @@ impl Shared {
     pub(crate) fn emit(&self, event: Event) {
         // The receiver is gone only during shutdown.
         let _ = self.events.send(event);
+        self.wake();
+    }
+
+    fn wake(&self) {
         if let Some(waker) = &self.waker {
             waker();
         }
+    }
+
+    fn publish_live_scan(&self, job: JobId, scan: LiveScan) {
+        *self.live_scan.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, scan));
+        self.wake();
+    }
+
+    pub(crate) fn take_live_scan(&self) -> Option<(JobId, LiveScan)> {
+        self.live_scan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     fn is_cancelled(&self, job: JobId) -> bool {
@@ -147,6 +167,7 @@ impl Shared {
     fn finish(&self, job: JobId, outcome: JobOutcome) {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         *active = None;
+        self.take_live_scan();
         self.emit(Event::JobFinished { job, outcome });
     }
 
@@ -458,6 +479,7 @@ pub(crate) struct JobObserver {
     warming: bool,
     last_percent: Option<u32>,
     last_emit: Instant,
+    last_live: Option<(Instant, usize, usize)>,
 }
 
 impl JobObserver {
@@ -471,11 +493,33 @@ impl JobObserver {
             warming: false,
             last_percent: None,
             last_emit: Instant::now(),
+            last_live: None,
+        }
+    }
+
+    fn update_live_scan(&mut self, frame: &RawFrame, finished: &[RawFrame], at_eof: bool) {
+        let rows = frame
+            .data
+            .len()
+            .checked_div(frame.params.bytes_per_line)
+            .unwrap_or(0);
+        if rows == 0
+            || self.last_live.is_some_and(|(sent, pass, previous_rows)| {
+                (!at_eof && sent.elapsed() < LIVE_INTERVAL)
+                    || (pass == finished.len() && rows == previous_rows)
+            })
+        {
+            return;
+        }
+        if let Some(scan) = live::sample(frame, finished) {
+            self.last_live = Some((Instant::now(), finished.len(), rows));
+            self.shared.publish_live_scan(self.job, scan);
         }
     }
 }
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+const LIVE_INTERVAL: Duration = Duration::from_millis(125);
 
 impl AcquireObserver for JobObserver {
     fn should_continue(&mut self) -> bool {
@@ -533,5 +577,11 @@ impl AcquireObserver for JobObserver {
             }
         }
         true
+    }
+
+    fn frame_updated(&mut self, frame: &RawFrame, finished: &[RawFrame], at_eof: bool) {
+        if !self.shared.is_cancelled(self.job) {
+            self.update_live_scan(frame, finished, at_eof);
+        }
     }
 }

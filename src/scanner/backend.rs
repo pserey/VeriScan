@@ -32,6 +32,8 @@ pub trait AcquireObserver {
     fn frame_started(&mut self, params: &FrameParams);
     /// `len` more bytes arrived. Returns whether to keep reading.
     fn data(&mut self, len: usize) -> bool;
+    /// Borrows the bytes received so far. At EOF the backend can still be parking.
+    fn frame_updated(&mut self, _frame: &RawFrame, _finished: &[RawFrame], _at_eof: bool) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,18 +100,23 @@ pub fn read_frames(
         let expected = params
             .lines
             .map_or(0, |lines| lines.saturating_mul(params.bytes_per_line));
-        let mut data = Vec::with_capacity(expected.min(MAX_PREALLOCATION));
+        let mut frame = RawFrame {
+            params,
+            data: Vec::with_capacity(expected.min(MAX_PREALLOCATION)),
+        };
         loop {
             let len = source.read(&mut chunk)?;
             if len == 0 {
+                observer.frame_updated(&frame, &frames, true);
                 break;
             }
-            data.extend_from_slice(&chunk[..len]);
+            frame.data.extend_from_slice(&chunk[..len]);
             if !observer.data(len) {
                 return Err(ScanError::Cancelled);
             }
+            observer.frame_updated(&frame, &frames, false);
         }
-        frames.push(RawFrame { params, data });
+        frames.push(frame);
         if !params.format.is_single_channel() || frames.len() == 3 || !source.next_frame()? {
             return Ok(frames);
         }

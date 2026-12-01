@@ -13,8 +13,8 @@ use crate::export::{self, ExportSettings, Scope};
 use crate::extract;
 use crate::prefs::{self, DeviceRef, InputPrefs, Prefs};
 use crate::scanner::{
-    Area, Capabilities, DeviceSummary, Event, JobId, JobKind, JobOutcome, Phase, PreviewDpi,
-    Progress, ScanError, ScanImage, Scanner, Settings,
+    Area, Capabilities, DeviceSummary, Event, JobId, JobKind, JobOutcome, LiveScan, Phase,
+    PreviewDpi, Progress, ScanError, ScanImage, Scanner, Settings,
 };
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -177,6 +177,12 @@ pub enum View {
     Captured,
 }
 
+pub struct LiveImage {
+    pub scan: LiveScan,
+    pub view: View,
+    pub revision: u64,
+}
+
 pub struct Workspace {
     scanner: Scanner,
     prefs: Prefs,
@@ -200,6 +206,7 @@ pub struct Workspace {
     pub crop_tool: CropTool,
 
     pub job: Option<JobStatus>,
+    pub live_image: Option<LiveImage>,
     pub session: Vec<Capture>,
     pub selected: Option<u64>,
     pub view: View,
@@ -249,6 +256,7 @@ impl Workspace {
             crop_preset: Preset::FullArea,
             crop_tool: CropTool::Select,
             job: None,
+            live_image: None,
             session: Vec::new(),
             selected: None,
             view: View::Preview,
@@ -611,6 +619,7 @@ impl Workspace {
         {
             status.cancelling = true;
             status.phase = StatusPhase::Device(Phase::Cancelling);
+            self.live_image = None;
             self.scanner.cancel(job);
         }
     }
@@ -946,6 +955,23 @@ impl Workspace {
         while let Some(event) = self.scanner.try_recv() {
             self.apply(event);
         }
+        if let Some((job, scan)) = self.scanner.take_live_scan()
+            && let Some(status) = &self.job
+            && status.job == Some(job)
+            && !status.cancelling
+        {
+            let view = match status.action {
+                Action::Preview => View::Preview,
+                Action::Scan => View::Captured,
+                Action::Export => unreachable!("exports have no scanner job"),
+            };
+            self.next_revision += 1;
+            self.live_image = Some(LiveImage {
+                scan,
+                view,
+                revision: self.next_revision,
+            });
+        }
         self.poll_extraction();
         while let Some(rx) = &self.export_results
             && let Ok(message) = rx.try_recv()
@@ -1102,6 +1128,7 @@ impl Workspace {
                     return;
                 }
                 self.job = None;
+                self.live_image = None;
                 match outcome {
                     JobOutcome::Completed => {}
                     JobOutcome::Cancelled => {
@@ -1160,6 +1187,7 @@ impl Workspace {
         let Some(rx) = &self.extraction else { return };
         let Ok(result) = rx.try_recv() else { return };
         self.extraction = None;
+        self.live_image = None;
         let scanner_done = self.job.as_ref().is_some_and(|j| j.job.is_none());
         match result {
             Ok(images) => {

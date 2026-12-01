@@ -2,6 +2,8 @@
 
 VeriScan is a Linux desktop app for scanning photos, documents, and film with SANE. Preview a scan, set the crop, and capture the image. Keep captures in one session to adjust colour, reorder pages, and export TIFF, PNG, JPEG, or an ordered PDF.
 
+The Preview and Captured views show image rows as the scanner sends them. Once the scan finishes, VeriScan displays the completed image and keeps the original resolution and bit depth for export.
+
 ## Build from source
 
 Install Rust 1.95 or later, libclang, pkg-config, and your distribution's SANE development files. Build and launch VeriScan from the source directory.

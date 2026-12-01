@@ -235,6 +235,62 @@ fn input_dropdowns_stay_aligned_when_switching_to_transparency() {
 }
 
 #[test]
+fn workspace_ui_shows_incoming_preview_and_capture_rows() {
+    let (mut h, control) = harness(REFERENCE, 1.0);
+    wait(&mut h, |ws| !ws.discovering);
+    h.get_by_label("Open Simulated flatbed").click();
+    wait(&mut h, |ws| ws.device.is_some());
+    {
+        let mut behaviour = control.behaviour();
+        behaviour.read_delay = Duration::from_millis(8);
+        behaviour.chunk = 16 * 1024;
+    }
+
+    click_footer(&h, "Preview");
+    wait(&mut h, |ws| ws.live_image.is_some());
+    let ws = h.state().workspace();
+    let live = ws.live_image.as_ref().unwrap();
+    assert_eq!(live.view, View::Preview);
+    assert!(ws.preview.is_none());
+    let first_height = live.scan.height;
+    wait(&mut h, |ws| {
+        ws.live_image.as_ref().is_some_and(|image| {
+            (first_height + 1..image.scan.expected_height).contains(&image.scan.height)
+        })
+    });
+    h.get_by_role_and_label(Role::Image, "Live preview canvas");
+    shot(&mut h, "live-preview");
+    wait(&mut h, |ws| ws.preview.is_some() && !ws.is_busy());
+    assert!(h.state().workspace().live_image.is_none());
+    h.get_by_role_and_label(Role::Image, "Preview canvas");
+
+    click_footer(&h, "Scan");
+    wait(&mut h, |ws| {
+        ws.live_image.as_ref().is_some_and(|image| {
+            (image.scan.expected_height / 4..image.scan.expected_height)
+                .contains(&image.scan.height)
+        })
+    });
+    let ws = h.state().workspace();
+    assert_eq!(ws.live_image.as_ref().unwrap().view, View::Captured);
+    assert!(ws.session.is_empty());
+    h.get_by_role_and_label(Role::Image, "Live capture canvas");
+    shot(&mut h, "live-capture");
+    wait(&mut h, |ws| !ws.session.is_empty() && !ws.is_busy());
+    assert!(h.state().workspace().live_image.is_none());
+    h.get_by_role_and_label(Role::Image, "Captured image canvas");
+
+    click_footer(&h, "Scan");
+    wait(&mut h, |ws| ws.live_image.is_some());
+    h.key_press(Key::Escape);
+    h.step();
+    assert!(h.state().workspace().live_image.is_none());
+    wait(&mut h, |ws| !ws.is_busy());
+    assert_eq!(h.state().workspace().session.len(), 1);
+    h.get_by_role_and_label(Role::Image, "Captured image canvas");
+}
+
+#[test]
 fn sub_crop_ui_film_strip_one_scan_three_items() {
     let (mut h, control) = harness(REFERENCE, 1.0);
     wait(&mut h, |ws| !ws.discovering);

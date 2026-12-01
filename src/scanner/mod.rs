@@ -6,6 +6,7 @@
 
 mod backend;
 mod decode;
+mod live;
 mod policy;
 mod sane;
 pub mod sim;
@@ -21,6 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub use backend::{AcquireObserver, Backend, FrameFormat, FrameParams, RawFrame, Session};
+pub use live::LiveScan;
 pub use policy::{AUTO_PREVIEW_PIXELS, auto_preview_dpi, choose_resolution};
 pub use sane::{SaneBackend, SaneSession};
 pub use types::*;
@@ -141,6 +143,11 @@ impl Scanner {
 
     pub fn try_recv(&self) -> Option<Event> {
         self.events.try_recv().ok()
+    }
+
+    /// Returns the latest display image, if one arrived since the last poll.
+    pub fn take_live_scan(&self) -> Option<(JobId, LiveScan)> {
+        self.shared.take_live_scan()
     }
 
     pub fn recv_timeout(&self, timeout: Duration) -> Option<Event> {
