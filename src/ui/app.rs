@@ -490,7 +490,7 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
     request
 }
 
-/// Output size for the next capture, or the selected item's metadata.
+/// Preview resolution and estimated capture size, or the captured item's metadata.
 fn idle_summary(ws: &Workspace) -> Option<String> {
     match ws.view {
         View::Preview => {
@@ -506,6 +506,12 @@ fn idle_summary(ws: &Workspace) -> Option<String> {
             let px = |mm: f64| (mm / 25.4 * dpi).round();
             let (w, h) = (px(area.width), px(area.height));
             let bytes = w * h * channels * f64::from(depth) / 8.0;
+            let preview = ws
+                .preview
+                .as_ref()
+                .filter(|preview| preview.image.dpi > 0.0)
+                .map(|preview| format!("Preview {:.0} dpi · ", preview.image.dpi))
+                .unwrap_or_default();
             // With sub-crops, the dimensions are the main crop's acquisition.
             let subs = match &ws.crop {
                 Some(crops) if ws.sub_crops_enabled() => match crops.subs.len() {
@@ -515,7 +521,7 @@ fn idle_summary(ws: &Workspace) -> Option<String> {
                 _ => String::new(),
             };
             Some(format!(
-                "{:.1} × {:.1} mm · {w:.0} × {h:.0} px · {dpi:.0} dpi · {}{subs}",
+                "{preview}Capture estimate {dpi:.0} dpi · {:.1} × {:.1} mm · {w:.0} × {h:.0} px · {}{subs}",
                 area.width,
                 area.height,
                 format_bytes(bytes)

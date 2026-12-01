@@ -12,7 +12,7 @@ use veriscan::crop::Handle;
 use veriscan::crop_set::Selected;
 use veriscan::prefs::Prefs;
 use veriscan::scanner::sim::{SimBackend, SimControl, SimDevice};
-use veriscan::scanner::{Area, Scanner};
+use veriscan::scanner::{Area, PreviewDpi, Scanner};
 use veriscan::ui::app::VeriScanApp;
 use veriscan::ui::theme;
 use veriscan::workspace::{Action, CropTool, View, Workspace};
@@ -232,6 +232,73 @@ fn input_dropdowns_stay_aligned_when_switching_to_transparency() {
         }
         shot(&mut h, name);
     }
+}
+
+#[test]
+fn workspace_ui_distinguishes_preview_dpi_from_the_next_capture_estimate() {
+    let (mut h, control) = harness(REFERENCE, 1.0);
+    wait(&mut h, |ws| !ws.discovering);
+    h.get_by_label("Open Simulated flatbed").click();
+    wait(&mut h, |ws| ws.device.is_some());
+    h.state_mut()
+        .workspace_mut()
+        .set_source("Transparency Adapter");
+    wait(&mut h, Workspace::sub_crops_enabled);
+    h.get_by_role_and_label(Role::ComboBox, "Capture")
+        .click_accesskit();
+    h.run();
+    h.get_by_label("1200 dpi").click();
+    wait(&mut h, |ws| {
+        ws.device.as_ref().unwrap().settings.resolution == Some(1200.0)
+    });
+    h.get_by_value("Auto (600 dpi)");
+
+    click_footer(&h, "Preview");
+    wait(&mut h, |ws| ws.preview.is_some() && !ws.is_busy());
+    let ws = h.state().workspace();
+    let preview = &ws.preview.as_ref().unwrap().image;
+    assert_eq!(preview.dpi, 600.0);
+    assert_eq!((preview.width, preview.height), (850, 5386));
+    assert_eq!(
+        ws.device.as_ref().unwrap().settings.resolution,
+        Some(1200.0)
+    );
+    h.get_by_label_contains("Preview 600 dpi · Capture estimate 1200 dpi");
+    shot(&mut h, "preview-and-capture-dpi");
+
+    h.get_by_role_and_label(Role::ComboBox, "Preview")
+        .click_accesskit();
+    h.run();
+    h.get_by_label("1200 dpi").click();
+    h.step();
+    assert_eq!(h.state().workspace().preview_dpi, PreviewDpi::Dpi(1200.0));
+    h.get_by_label_contains("Preview 600 dpi · Capture estimate 1200 dpi");
+
+    h.state_mut().workspace_mut().set_crop(Area {
+        x: 0.0,
+        y: 0.0,
+        width: 25.4,
+        height: 12.7,
+    });
+    h.step();
+    click_footer(&h, "Scan");
+    wait(&mut h, |ws| {
+        ws.selected_capture().is_some() && !ws.is_busy()
+    });
+    let ws = h.state().workspace();
+    let capture = &ws.selected_capture().unwrap().image;
+    assert_eq!(capture.dpi, 1200.0);
+    assert_eq!((capture.width, capture.height), (1200, 600));
+    let acquisitions = control.acquisitions();
+    assert_eq!(acquisitions.len(), 2);
+    assert_eq!(
+        (acquisitions[0].preview, acquisitions[0].dpi),
+        (true, 600.0)
+    );
+    assert_eq!(
+        (acquisitions[1].preview, acquisitions[1].dpi),
+        (false, 1200.0)
+    );
 }
 
 #[test]
