@@ -5,3 +5,6 @@ edition = "2024"
 rust-version = "1.85"
 description = "Linux desktop scanning app for flatbed photos, documents, and transparency scans"
 publish = false
+
+[dependencies]
+libsane = "=0.1.0"
