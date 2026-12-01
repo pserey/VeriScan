@@ -1,11 +1,13 @@
-//! Live film run on real hardware: Transparency source, main crop, sub-crops,
-//! one acquisition, one image per sub-crop. Ignored by default because it
-//! moves the scanner and feeds film.
+//! Live G4050 film run on real hardware. Use the reviewed patched backend
+//! and a fresh output folder. The debug trace marks the start of the approach
+//! feed, where the test presses Escape to cancel its first scan.
 //!
 //! ```text
-//! LD_LIBRARY_PATH=~/.local/lib/sane-g4050 \
-//! VERISCAN_LIVE_MODEL=G4050 VERISCAN_LIVE_OUT=<dir> VERISCAN_LIVE_DPI=1200 \
-//!     cargo test --release --test live_film -- --ignored --nocapture
+//! export LD_LIBRARY_PATH=~/code/artifacts/g4050-sane-transparency/prefix-candidate/lib/sane
+//! export SANE_DEBUG_GENESYS=5 VERISCAN_LIVE_MODEL=G4050 VERISCAN_LIVE_OUT=<dir>
+//! mkdir -p "$VERISCAN_LIVE_OUT"
+//! export VERISCAN_LIVE_TRACE="$VERISCAN_LIVE_OUT/run.log"
+//! cargo test --release --test live_film -- --ignored --nocapture 2>&1 | tee "$VERISCAN_LIVE_TRACE"
 //! ```
 //!
 //! After the preview it writes `preview.png` (full preview) and
@@ -17,21 +19,24 @@
 //! ```
 //!
 //! `main` is in source mm; `subs` are in mm from the main crop's top-left.
-//! The crops are drawn with the canvas tools, then Scan runs once and every
-//! item is exported as a TIFF.
+//! Draw three sub-crops. After the cancelled scan, one successful scan
+//! produces three 48-bit RGB TIFFs through the saved profile.
 
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Pos2, Vec2};
+use eframe::egui::{Key, Pos2, Vec2, ViewportId};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use veriscan::crop_set::Selected;
+use veriscan::export::{Format, Scope};
 use veriscan::prefs::Prefs;
-use veriscan::scanner::{Area, Samples, ScanImage, Scanner};
+use veriscan::scanner::{Area, Phase, Samples, ScanImage, Scanner};
 use veriscan::ui::app::VeriScanApp;
 use veriscan::ui::theme;
-use veriscan::workspace::{CropTool, StatusPhase, Workspace};
+use veriscan::workspace::{CropTool, NoticeLevel, ProfileState, StatusPhase, Workspace};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(600);
 const CROPS_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -74,6 +79,62 @@ fn click_footer(h: &App, label: &str) {
         .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
         .unwrap_or_else(|| panic!("no `{label}` button"))
         .click();
+}
+
+fn assert_busy_repaints(h: &App) {
+    let delay = h.output().viewport_output[&ViewportId::ROOT].repaint_delay;
+    assert!(
+        delay <= Duration::from_millis(100),
+        "repaint delay {delay:?}"
+    );
+}
+
+fn cancel_at_approach(h: &mut App, trace: &Path) {
+    let mut trace = BufReader::new(File::open(trace).expect("open the live genesys trace"));
+    trace.seek(SeekFrom::End(0)).unwrap();
+    click_footer(h, "Scan");
+    h.step();
+    assert_busy_repaints(h);
+    let start = Instant::now();
+    let mut line = String::new();
+    'approach: loop {
+        while trace.read_line(&mut line).unwrap() > 0 {
+            if line.ends_with('\n') {
+                if line.contains("scanner_g4050_film_wait_for_image") && line.contains(": start") {
+                    break 'approach;
+                }
+                line.clear();
+            }
+        }
+        assert!(ws(h).is_busy(), "scan ended before the approach");
+        assert!(
+            start.elapsed() < STEP_TIMEOUT,
+            "no approach marker in genesys trace"
+        );
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let job = ws(h).job.as_ref().expect("scan ended before the approach");
+    assert_eq!(job.phase, StatusPhase::Device(Phase::Preparing));
+    assert!(job.elapsed() > Duration::ZERO);
+    eprintln!(
+        "approach seen after {:.2} s: {}",
+        start.elapsed().as_secs_f32(),
+        line.trim()
+    );
+
+    h.key_press(Key::Escape);
+    h.step();
+    assert_eq!(
+        ws(h).job.as_ref().unwrap().phase,
+        StatusPhase::Device(Phase::Cancelling)
+    );
+    assert_busy_repaints(h);
+    wait(h, "cancel and park", |ws| !ws.is_busy());
+    assert!(ws(h).session.is_empty());
+    let notice = ws(h).notice.as_ref().expect("cancellation status");
+    assert_eq!(notice.level, NoticeLevel::Info);
+    assert!(notice.text.starts_with("Cancelled."));
 }
 
 fn drag(h: &mut App, a: Pos2, b: Pos2) {
@@ -149,15 +210,29 @@ fn parse_crops(text: &str) -> (Area, f64, Vec<Area>) {
 fn live_film_main_crop_sub_crops_one_pass() {
     let model = std::env::var("VERISCAN_LIVE_MODEL").expect("set VERISCAN_LIVE_MODEL");
     let out = PathBuf::from(std::env::var_os("VERISCAN_LIVE_OUT").expect("set VERISCAN_LIVE_OUT"));
+    let trace =
+        PathBuf::from(std::env::var_os("VERISCAN_LIVE_TRACE").expect("set VERISCAN_LIVE_TRACE"));
     let dpi: f64 = std::env::var("VERISCAN_LIVE_DPI").map_or(1200.0, |v| v.parse().unwrap());
     std::fs::create_dir_all(&out).unwrap();
+    let settings_path = out.join("settings.json");
+    let crops_path = out.join("crops.json");
+    assert!(
+        !settings_path.exists() && !crops_path.exists(),
+        "use a fresh output folder"
+    );
     let base = out.clone();
+    let prefs_path = settings_path.clone();
     let mut h = Harness::builder()
         .with_size(Vec2::new(1024.0, 720.0))
         .wgpu()
         .build_eframe(move |cc| {
             theme::apply(&cc.egui_ctx);
-            let mut ws = Workspace::new(Scanner::spawn_sane(None), Prefs::default(), None, None);
+            let mut ws = Workspace::new(
+                Scanner::spawn_sane(None),
+                Prefs::default(),
+                Some(prefs_path.clone()),
+                None,
+            );
             ws.base_folder = base;
             VeriScanApp::new(ws)
         });
@@ -184,8 +259,21 @@ fn live_film_main_crop_sub_crops_one_pass() {
         .find(|s| s.contains("Transparency"))
         .cloned()
         .expect("Transparency source: load the patched backend with LD_LIBRARY_PATH");
+    h.state_mut().workspace_mut().set_source("Flatbed");
+    wait(&mut h, "flatbed source", |ws| {
+        ws.device.as_ref().unwrap().settings.source.as_deref() == Some("Flatbed")
+    });
+    h.state_mut().workspace_mut().set_resolution(300.0);
+    wait(&mut h, "flatbed at 300 dpi", |ws| {
+        ws.device.as_ref().unwrap().settings.resolution == Some(300.0)
+    });
     h.state_mut().workspace_mut().set_source(&film);
     wait(&mut h, "source", |ws| ws.sub_crops_enabled());
+    assert_eq!(
+        ws(&h).device.as_ref().unwrap().settings.resolution,
+        Some(600.0)
+    );
+    eprintln!("resolution after switch from Flatbed to {film}: 600 dpi");
     {
         let w = h.state_mut().workspace_mut();
         w.set_mode("Color");
@@ -206,6 +294,7 @@ fn live_film_main_crop_sub_crops_one_pass() {
     click_footer(&h, "Preview");
     h.step();
     assert!(ws(&h).is_busy());
+    assert_busy_repaints(&h);
     wait(&mut h, "preview", |ws| !ws.is_busy());
     let preview = ws(&h)
         .preview
@@ -233,7 +322,6 @@ fn live_film_main_crop_sub_crops_one_pass() {
         .unwrap();
 
     // Wait for the crops chosen from the preview.
-    let crops_path = out.join("crops.json");
     eprintln!("waiting for {}", crops_path.display());
     let start = Instant::now();
     while !crops_path.exists() {
@@ -243,6 +331,7 @@ fn live_film_main_crop_sub_crops_one_pass() {
     }
     std::thread::sleep(Duration::from_millis(300));
     let (main, angle, subs) = parse_crops(&std::fs::read_to_string(&crops_path).unwrap());
+    assert_eq!(subs.len(), 3, "provide three sub-crops for the release run");
     eprintln!("crops: main {main:?}, angle {angle}, {} subs", subs.len());
 
     // Draw them through the canvas and Crop pane, as a user would.
@@ -292,19 +381,18 @@ fn live_film_main_crop_sub_crops_one_pass() {
     eprintln!("acquisition bounds: {:?}", crops.bounds());
     h.render().unwrap().save(out.join("02-crops.png")).unwrap();
 
-    eprintln!("scan:");
+    eprintln!("scan to cancel during approach:");
+    cancel_at_approach(&mut h, &trace);
+
+    eprintln!("recovery scan:");
     click_footer(&h, "Scan");
     h.step();
     assert!(ws(&h).is_busy());
     wait(&mut h, "scan", |ws| !ws.is_busy());
     assert!(ws(&h).notice.is_none(), "{:?}", ws(&h).notice);
-    let session: Vec<_> = ws(&h)
-        .session
-        .iter()
-        .map(|c| (c.id, c.image.clone()))
-        .collect();
-    assert_eq!(session.len(), subs.len().max(1));
-    for (i, (_, image)) in session.iter().enumerate() {
+    assert_eq!(ws(&h).session.len(), 3);
+    for (i, capture) in ws(&h).session.iter().enumerate() {
+        let image = &capture.image;
         eprintln!(
             "item {}: {} × {} px, {}-bit × {}, {:.0} dpi",
             i + 1,
@@ -314,6 +402,7 @@ fn live_film_main_crop_sub_crops_one_pass() {
             image.channels,
             image.dpi
         );
+        assert_eq!((image.bits_per_channel(), image.channels), (16, 3));
         save_png(image, &out.join(format!("item-{}.png", i + 1)), 1200);
     }
     h.render()
@@ -321,15 +410,35 @@ fn live_film_main_crop_sub_crops_one_pass() {
         .save(out.join("03-captured.png"))
         .unwrap();
 
-    for (id, _) in &session {
-        h.state_mut().workspace_mut().select_capture(*id);
-        h.step();
-        click_footer(&h, "Export");
-        h.step();
-        wait(&mut h, "export", |ws| !ws.is_busy());
-        let saved = ws(&h).selected_capture().unwrap().saved_to.clone();
-        eprintln!("saved: {saved:?}");
-        assert!(saved.is_some_and(|p| p.exists()));
+    let profile_name = "Film TIFFs";
+    {
+        let ws = h.state_mut().workspace_mut();
+        ws.export.format = Format::Tiff;
+        ws.export.scope = Scope::All;
+        ws.export.subfolder = Some("exports".into());
+        ws.save_profile(profile_name).unwrap();
+        ws.export.format = Format::Png;
+        ws.export.subfolder = None;
+        let prefs = Prefs::load(&settings_path);
+        let profile = prefs
+            .profiles
+            .iter()
+            .find(|profile| profile.name == profile_name)
+            .unwrap();
+        ws.apply_profile(&profile.id);
+        assert!(matches!(ws.profile_state(), ProfileState::Applied { .. }));
+    }
+    h.step();
+    click_footer(&h, "Export");
+    h.step();
+    wait(&mut h, "export profiled TIFFs", |ws| !ws.is_busy());
+    for capture in &ws(&h).session {
+        let tiff = capture.saved_to.as_ref().expect("saved TIFF");
+        assert_eq!(tiff.parent(), Some(out.join("exports").as_path()));
+        assert!(tiff.is_file() && tiff.extension().unwrap() == "tif");
+        let mut image = tiff::decoder::Decoder::new(File::open(tiff).unwrap()).unwrap();
+        assert_eq!(image.colortype().unwrap(), tiff::ColorType::RGB(16));
+        eprintln!("saved {}", tiff.display());
     }
 }
 

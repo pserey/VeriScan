@@ -7,10 +7,11 @@
 //! ```
 //!
 //! It opens the only device whose model contains `VERISCAN_LIVE_MODEL`,
-//! previews at Auto dpi, drags the crop to a 100 × 100 mm area at the top
-//! left of the bed, scans it at 300 dpi and 16 bits per channel in colour,
-//! and exports a TIFF into `VERISCAN_LIVE_OUT`, with screenshots of each step.
-//! Saved preferences are not read or written.
+//! previews and scans two differently sized crops at 300 dpi, then exports an
+//! ordered PDF. Start with the first page on the bed. When prompted, replace it
+//! with a visibly different second page, then create `page-2-ready` in the
+//! fresh output folder. Put both pages at the top-left of the bed. Inspect the
+//! exported PDF with `pdfinfo -f 1 -l 2` and render it with `pdftoppm -png`.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use eframe::egui::Vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use veriscan::crop::Handle;
+use veriscan::export::{Format, Scope};
 use veriscan::prefs::Prefs;
 use veriscan::scanner::Scanner;
 use veriscan::ui::app::VeriScanApp;
@@ -26,6 +28,7 @@ use veriscan::ui::theme;
 use veriscan::workspace::{StatusPhase, Workspace};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(300);
+const PAGE_SWAP_TIMEOUT: Duration = Duration::from_secs(900);
 
 struct Run {
     h: Harness<'static, VeriScanApp>,
@@ -81,14 +84,35 @@ impl Run {
             .unwrap_or_else(|| panic!("no `{label}` button"))
             .click();
     }
+
+    fn crop_size(&mut self, width: f64, height: f64) {
+        let view = self.h.state().canvas_viewport().expect("canvas");
+        let crop = self.ws().crop_area().expect("crop");
+        let (x, y) = Handle::SE.position(crop);
+        let from = view.to_screen(x, y);
+        let to = view.to_screen(crop.x + width, crop.y + height);
+        self.h.drag_at(from);
+        self.h.step();
+        for i in 1..=8 {
+            self.h.hover_at(from + (to - from) * (i as f32 / 8.0));
+            self.h.step();
+        }
+        self.h.drop_at(to);
+        self.h.step();
+        let crop = self.ws().crop_area().unwrap();
+        eprintln!("crop: {crop:?}");
+        assert!((crop.width - width).abs() < 1.5 && (crop.height - height).abs() < 1.5);
+    }
 }
 
 #[test]
 #[ignore = "moves real scanner hardware; run with --ignored"]
-fn live_flatbed_preview_crop_scan_export() {
+fn live_flatbed_two_pages_export_in_order() {
     let model = std::env::var("VERISCAN_LIVE_MODEL").expect("set VERISCAN_LIVE_MODEL");
     let out = PathBuf::from(std::env::var_os("VERISCAN_LIVE_OUT").expect("set VERISCAN_LIVE_OUT"));
     std::fs::create_dir_all(&out).unwrap();
+    let page_ready = out.join("page-2-ready");
+    assert!(!page_ready.exists(), "use a fresh output folder");
 
     let h = Harness::builder()
         .with_size(Vec2::new(1024.0, 720.0))
@@ -171,23 +195,7 @@ fn live_flatbed_preview_crop_scan_export() {
     );
     run.shot("02-preview");
 
-    // Drag the bottom-right handle so the crop is 100 × 100 mm at the top left.
-    let view = run.h.state().canvas_viewport().expect("canvas");
-    let crop = run.ws().crop_area().expect("crop");
-    let (x, y) = Handle::SE.position(crop);
-    let from = view.to_screen(x, y);
-    let to = view.to_screen(crop.x + 100.0, crop.y + 100.0);
-    run.h.drag_at(from);
-    run.h.step();
-    for i in 1..=8 {
-        run.h.hover_at(from + (to - from) * (i as f32 / 8.0));
-        run.h.step();
-    }
-    run.h.drop_at(to);
-    run.h.step();
-    let crop = run.ws().crop_area().unwrap();
-    eprintln!("crop: {crop:?}");
-    assert!((crop.width - 100.0).abs() < 1.5 && (crop.height - 100.0).abs() < 1.5);
+    run.crop_size(100.0, 100.0);
     run.shot("03-cropped");
 
     eprintln!("scan:");
@@ -213,13 +221,54 @@ fn live_flatbed_preview_crop_scan_export() {
     assert_eq!(capture.image.channels, 3);
     run.shot("04-captured");
 
+    eprintln!(
+        "Swap in the second page, then create {}",
+        page_ready.display()
+    );
+    let start = Instant::now();
+    while !page_ready.is_file() {
+        assert!(
+            start.elapsed() < PAGE_SWAP_TIMEOUT,
+            "second page not confirmed"
+        );
+        run.h.step();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let first_preview = run.ws().preview.as_ref().unwrap().revision;
+    run.click_footer("Preview");
+    run.h.step();
+    run.wait("second preview", |ws| !ws.is_busy());
+    assert!(run.ws().preview.as_ref().unwrap().revision > first_preview);
+    run.crop_size(80.0, 120.0);
+    run.shot("05-second-crop");
+    run.click_footer("Scan");
+    run.h.step();
+    run.wait("second scan", |ws| !ws.is_busy());
+    let [first, second] = run.ws().session.as_slice() else {
+        panic!("expected two captures: {:?}", run.ws().notice);
+    };
+    assert_eq!(first.id, capture.id);
+    assert!(first.image.width > second.image.width && first.image.height < second.image.height);
+    eprintln!(
+        "PDF page 1: {} × {} px, page 2: {} × {} px",
+        first.image.width, first.image.height, second.image.width, second.image.height
+    );
+
+    {
+        let ws = run.h.state_mut().workspace_mut();
+        ws.export.format = Format::Pdf;
+        ws.export.scope = Scope::All;
+    }
+    run.h.step();
     run.click_footer("Export");
     run.h.step();
     run.wait("export", |ws| !ws.is_busy());
-    let saved = run.ws().selected_capture().unwrap().saved_to.clone();
-    eprintln!("saved: {saved:?}");
-    assert!(saved.is_some_and(|p| p.exists()), "{:?}", run.ws().notice);
-    run.shot("05-exported");
+    let pdf = run.ws().session[0].saved_to.as_ref().expect("PDF export");
+    assert_eq!(run.ws().session[1].saved_to.as_ref(), Some(pdf));
+    assert!(pdf.is_file() && pdf.extension().unwrap() == "pdf");
+    eprintln!("saved {}", pdf.display());
+    run.shot("06-exported-pdf");
 
     run.h.state_mut().workspace_mut().refresh();
     run.wait("idle", |ws| !ws.discovering);
