@@ -2,9 +2,10 @@
 name = "veriscan"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 description = "Linux desktop scanning app for flatbed photos, documents, and transparency scans"
 publish = false
 
 [dependencies]
+eframe = "0.37"
 libsane = "=0.1.0"

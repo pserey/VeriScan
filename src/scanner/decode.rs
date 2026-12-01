@@ -72,8 +72,10 @@ fn extend_samples(line: &[u8], count: usize, out: &mut Sink<'_>) {
         Sink::Eight(out) => out.extend_from_slice(&line[..count]),
         Sink::Sixteen(out) => out.extend(
             line[..count * 2]
-                .chunks_exact(2)
-                .map(|pair| u16::from_ne_bytes([pair[0], pair[1]])),
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_ne_bytes(*pair)),
         ),
     }
 }
