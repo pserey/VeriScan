@@ -7,5 +7,7 @@ description = "Linux desktop scanning app for flatbed photos, documents, and tra
 publish = false
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 eframe = "0.37"
 libsane = "=0.1.0"
+tiff = "0.11"
