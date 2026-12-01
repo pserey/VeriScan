@@ -1,0 +1,217 @@
+//! Shared controls: inspector sections, option rows, action buttons, and the
+//! job status line.
+
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align, Align2, CornerRadius, Layout, Response, RichText, Role, Sense, Stroke, StrokeKind,
+    Ui, Vec2, WidgetInfo,
+};
+
+use super::theme::{self, CONTROL_HEIGHT, FOCUS_WIDTH, GAP, GROUP_GAP, RADIUS, tokens};
+use crate::scanner::Progress;
+
+/// A short heading followed by aligned option rows.
+pub fn section<R>(ui: &mut Ui, heading: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.add_space(GROUP_GAP / 2.0);
+    ui.label(RichText::new(heading).heading().strong());
+    ui.add_space(2.0);
+    let result = contents(ui);
+    ui.add_space(GROUP_GAP / 2.0);
+    result
+}
+
+/// Width given to option labels so values line up.
+const LABEL_WIDTH: f32 = 116.0;
+
+/// Label on the left and value on the right. On narrow widths the label sits
+/// above the value. The label names the control for assistive technology.
+pub fn option_row(ui: &mut Ui, label: &str, value: impl FnOnce(&mut Ui) -> Response) -> Response {
+    let text = RichText::new(label).color(tokens().muted_text);
+    let narrow = ui.available_width() < LABEL_WIDTH + 140.0;
+    if narrow {
+        let label = ui.label(text);
+        return value(ui).labelled_by(label.id);
+    }
+    ui.horizontal(|ui| {
+        let label = ui
+            .allocate_ui_with_layout(
+                Vec2::new(LABEL_WIDTH, CONTROL_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(LABEL_WIDTH);
+                    ui.label(text)
+                },
+            )
+            .inner;
+        value(ui).labelled_by(label.id)
+    })
+    .inner
+}
+
+/// A muted explanatory line, for example why a control is disabled.
+pub fn hint(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).small().color(tokens().muted_text));
+}
+
+/// An inline validation message paired with the error colour.
+pub fn invalid(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).small().color(tokens().error));
+}
+
+/// How an action button looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonState {
+    Ready,
+    /// Not available right now; drawn dimmed and not clickable.
+    Disabled,
+    /// This button started the current job: keeps its label, shows a spinner,
+    /// and ignores clicks.
+    Busy,
+}
+
+/// A verb button. `primary` draws the accent fill (one per context).
+pub fn action_button(ui: &mut Ui, label: &str, primary: bool, state: ButtonState) -> Response {
+    let t = tokens();
+    let font = theme::body();
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, t.text);
+    let spinner = 14.0;
+    let busy = state == ButtonState::Busy;
+    let extra = if busy { spinner + 6.0 } else { 0.0 };
+    let size = Vec2::new(galley.size().x + 24.0 + extra, CONTROL_HEIGHT);
+    let sense = if state == ButtonState::Ready {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response
+        .widget_info(|| WidgetInfo::labeled(Role::Button, state != ButtonState::Disabled, label));
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered() && state == ButtonState::Ready;
+        let (fill, text, outline) = match (primary, state) {
+            (true, ButtonState::Disabled) => (t.field, t.muted_text, t.divider),
+            (true, _) => (t.accent, t.on_accent, t.accent),
+            (false, ButtonState::Disabled) => (t.field, t.muted_text, t.divider),
+            (false, _) if hovered => (t.field_hover, t.text, t.control_outline),
+            (false, _) => (t.field, t.text, t.control_outline),
+        };
+        let fill = if primary && hovered {
+            fill.gamma_multiply(1.08)
+        } else {
+            fill
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(RADIUS), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(RADIUS),
+            Stroke::new(1.0, outline),
+            StrokeKind::Inside,
+        );
+        let mut x = rect.left() + 12.0;
+        if busy {
+            let spin_rect = egui::Rect::from_center_size(
+                egui::pos2(x + spinner / 2.0, rect.center().y),
+                Vec2::splat(spinner),
+            );
+            egui::Spinner::new().color(text).paint_at(ui, spin_rect);
+            x += spinner + 6.0;
+        }
+        painter.text(
+            egui::pos2(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            theme::body(),
+            text,
+        );
+        if response.has_focus() {
+            focus_ring(ui, rect);
+        }
+    }
+    response
+}
+
+/// The 2 pt accent focus outline.
+pub fn focus_ring(ui: &Ui, rect: egui::Rect) {
+    ui.painter().rect_stroke(
+        rect.expand(2.0),
+        CornerRadius::same(RADIUS + 2),
+        Stroke::new(FOCUS_WIDTH, tokens().accent),
+        StrokeKind::Outside,
+    );
+}
+
+/// `m:ss` for the elapsed counter.
+pub fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// Phase, elapsed time, and progress, shared by every job type.
+pub fn job_status(ui: &mut Ui, phase: &str, elapsed: Duration, progress: Progress) {
+    let t = tokens();
+    ui.horizontal(|ui| {
+        ui.add(egui::Spinner::new().size(14.0).color(t.accent));
+        ui.label(RichText::new(phase).color(t.text).strong());
+        ui.label(
+            RichText::new(format_elapsed(elapsed))
+                .font(theme::mono())
+                .color(t.muted_text),
+        );
+        let width = (ui.available_width() - GAP).clamp(60.0, 220.0);
+        match progress {
+            Progress::Fraction(fraction) => {
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(width)
+                        .desired_height(8.0)
+                        .fill(t.accent),
+                );
+                ui.label(
+                    RichText::new(format!("{:.0}%", fraction * 100.0))
+                        .font(theme::mono())
+                        .color(t.muted_text),
+                );
+            }
+            Progress::Indeterminate => {
+                ui.add(
+                    egui::ProgressBar::new(0.0)
+                        .desired_width(width)
+                        .desired_height(8.0)
+                        .animate(true)
+                        .fill(t.accent),
+                );
+            }
+        }
+    });
+}
+
+/// Human-readable byte count.
+pub fn format_bytes(bytes: f64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_status_formats() {
+        assert_eq!(format_elapsed(Duration::from_secs(75)), "1:15");
+        assert_eq!(format_elapsed(Duration::from_millis(999)), "0:00");
+        assert_eq!(format_bytes(999.0), "999 B");
+        assert_eq!(format_bytes(49_800_000.0), "49.8 MB");
+    }
+}
