@@ -9,7 +9,10 @@ publish = false
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 eframe = "0.37"
+flate2 = "1"
+jpeg-encoder = "0.6"
 libsane = "=0.1.0"
+png = "0.18"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tiff = "0.11"
