@@ -1,0 +1,39 @@
+pkgname=veriscan
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Desktop scanning app for flatbed photos, documents, and film'
+arch=('x86_64')
+url='https://github.com/pserey/VeriScan'
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxcursor' 'libxi' 'libxkbcommon'
+         'libxkbcommon-x11' 'libxrandr' 'mesa' 'sane' 'vulkan-icd-loader' 'wayland')
+makedepends=('cargo')
+options=('!debug')
+
+# Use a local Git archive of the revision being packaged.
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$srcdir/$pkgname-$pkgver"
+    cargo fetch --locked --target host-tuple
+}
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    cargo build --frozen --release --bins
+}
+
+check() {
+    cd "$srcdir/$pkgname-$pkgver"
+    cargo test --frozen --release --lib --test sane_test_backend
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    install -Dm755 -t "$pkgdir/usr/bin" target/release/veriscan target/release/veriscan-probe
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 packaging/veriscan.desktop "$pkgdir/usr/share/applications/veriscan.desktop"
+    install -Dm644 packaging/veriscan.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/veriscan.png"
+}

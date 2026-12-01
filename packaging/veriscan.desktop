@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VeriScan
+Comment=Scan photos, documents, and film
+Exec=veriscan
+Icon=veriscan
+Terminal=false
+Categories=Graphics;Scanning;
+Keywords=scanner;scan;flatbed;film;SANE;
