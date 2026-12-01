@@ -10,4 +10,6 @@ publish = false
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 eframe = "0.37"
 libsane = "=0.1.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 tiff = "0.11"
