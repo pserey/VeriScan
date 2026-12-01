@@ -9,12 +9,13 @@ use eframe::egui::{self, Key, Modifiers, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use veriscan::crop::Handle;
+use veriscan::crop_set::Selected;
 use veriscan::prefs::Prefs;
 use veriscan::scanner::Scanner;
 use veriscan::scanner::sim::{SimBackend, SimControl, SimDevice};
 use veriscan::ui::app::VeriScanApp;
 use veriscan::ui::theme;
-use veriscan::workspace::{Action, View, Workspace};
+use veriscan::workspace::{Action, CropTool, View, Workspace};
 
 const REFERENCE: Vec2 = Vec2::new(1024.0, 720.0);
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -103,7 +104,7 @@ fn workspace_ui_preview_crop_scan_export_at_reference_size() {
 
     // Drag the bottom-right handle up and left by 50 mm.
     let view = h.state().canvas_viewport().expect("canvas drawn");
-    let crop = h.state().workspace().crop.expect("full-area crop");
+    let crop = h.state().workspace().crop_area().expect("full-area crop");
     let (x, y) = Handle::SE.position(crop);
     let from = view.to_screen(x, y);
     let to = view.to_screen(x - 50.0, y - 50.0);
@@ -115,7 +116,7 @@ fn workspace_ui_preview_crop_scan_export_at_reference_size() {
     }
     h.drop_at(to);
     h.step();
-    let dragged = h.state().workspace().crop.unwrap();
+    let dragged = h.state().workspace().crop_area().unwrap();
     assert!(
         (dragged.width - (crop.width - 50.0)).abs() < 0.5,
         "{dragged:?}"
@@ -130,7 +131,7 @@ fn workspace_ui_preview_crop_scan_export_at_reference_size() {
     h.step();
     h.key_press(Key::ArrowDown);
     h.step();
-    let nudged = h.state().workspace().crop.unwrap();
+    let nudged = h.state().workspace().crop_area().unwrap();
     assert!((nudged.x - (dragged.x + 1.0)).abs() < 1e-6, "{nudged:?}");
     assert!((nudged.y - (dragged.y + 0.1)).abs() < 1e-6, "{nudged:?}");
     shot(&mut h, "05-cropped");
@@ -198,4 +199,112 @@ fn workspace_ui_with_enlarged_text_and_narrow_window() {
         }
         shot(&mut h, name);
     }
+}
+
+#[test]
+fn sub_crop_ui_film_strip_one_scan_three_items() {
+    let (mut h, control) = harness(REFERENCE, 1.0);
+    wait(&mut h, |ws| !ws.discovering);
+    h.get_by_label("Open Simulated flatbed").click();
+    wait(&mut h, |ws| ws.device.is_some());
+    h.state_mut()
+        .workspace_mut()
+        .set_source("Transparency Adapter");
+    wait(&mut h, |ws| ws.sub_crops_enabled());
+    h.state_mut().workspace_mut().set_depth(16);
+    wait(&mut h, |ws| {
+        ws.device.as_ref().unwrap().settings.depth == Some(16)
+    });
+    click_footer(&h, "Preview");
+    wait(&mut h, |ws| ws.preview.is_some() && !ws.is_busy());
+    h.get_by_label("Crop").click();
+    h.step();
+
+    let drag = |h: &mut Harness<'_, VeriScanApp>, from: (f64, f64), to: (f64, f64)| {
+        let view = h.state().canvas_viewport().expect("canvas");
+        let (a, b) = (view.to_screen(from.0, from.1), view.to_screen(to.0, to.1));
+        h.drag_at(a);
+        h.step();
+        for i in 1..=6 {
+            h.hover_at(a + (b - a) * (i as f32 / 6.0));
+            h.step();
+        }
+        h.drop_at(b);
+        h.step();
+    };
+
+    // Draw the main crop over most of the strip.
+    h.get_by_label("Draw crop").click();
+    h.step();
+    drag(&mut h, (6.0, 8.0), (30.0, 150.0));
+    let main = h.state().workspace().crop_area().expect("main crop");
+    assert!(
+        (main.width - 24.0).abs() < 0.5 && (main.height - 142.0).abs() < 0.5,
+        "{main:?}"
+    );
+    assert_eq!(
+        h.state().workspace().crop_tool,
+        CropTool::Select,
+        "back to selection"
+    );
+
+    // Three frames of different sizes with gaps.
+    for (from, to) in [
+        ((8.0, 12.0), (28.0, 44.0)),
+        ((8.0, 52.0), (26.0, 80.0)),
+        ((9.0, 90.0), (28.0, 140.0)),
+    ] {
+        h.get_by_label("Add sub-crop").click();
+        h.step();
+        drag(&mut h, from, to);
+    }
+    let crops = h.state().workspace().crop.clone().unwrap();
+    assert_eq!(crops.subs.len(), 3);
+    assert_eq!(
+        crops.selected,
+        Selected::Sub(crops.subs[2].id),
+        "new sub-crop selected"
+    );
+
+    // Select the main crop by clicking an empty part of it, then rotate it
+    // with the handle.
+    let view = h.state().canvas_viewport().unwrap();
+    h.get_by_label("Select main crop").click();
+    h.step();
+    let (cx, cy) = crops.centre();
+    let centre = view.to_screen(cx, cy);
+    let top = view.to_screen(cx, crops.main.y);
+    let knob = top + (top - centre).normalized() * 26.0;
+    let radius = knob.distance(centre);
+    let turned = centre + Vec2::angled((-90.0f32 + 3.0).to_radians()) * radius;
+    h.drag_at(knob);
+    h.step();
+    for i in 1..=6 {
+        h.hover_at(knob + (turned - knob) * (i as f32 / 6.0));
+        h.step();
+    }
+    h.drop_at(turned);
+    h.step();
+    let crops = h.state().workspace().crop.clone().unwrap();
+    assert!((crops.angle - 3.0).abs() < 0.3, "angle {}", crops.angle);
+    assert!(h.state().workspace().capture_blocker().is_none());
+    shot(&mut h, "10-film-sub-crops");
+
+    let before = control.acquisitions().len();
+    click_footer(&h, "Scan");
+    h.step();
+    assert!(h.state().workspace().is_busy());
+    wait(&mut h, |ws| !ws.is_busy());
+    assert_eq!(
+        control.acquisitions().len(),
+        before + 1,
+        "one capture request"
+    );
+    let ws = h.state().workspace();
+    assert!(ws.notice.is_none(), "{:?}", ws.notice);
+    assert_eq!(ws.session.len(), 3);
+    for label in ["Item 1", "Item 2", "Item 3"] {
+        assert!(h.query_by_label(label).is_some(), "{label}");
+    }
+    shot(&mut h, "11-film-captured");
 }

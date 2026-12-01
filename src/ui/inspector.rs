@@ -6,10 +6,11 @@ use eframe::egui::{self, ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui
 
 use super::components::{hint, invalid, option_row, section};
 use super::theme::{GAP, tokens};
-use crate::crop::{self, Field, Preset};
+use crate::crop::{Field, Preset};
+use crate::crop_set::Selected;
 use crate::export;
 use crate::scanner::{PreviewDpi, Resolutions, auto_preview_dpi};
-use crate::workspace::Workspace;
+use crate::workspace::{CropTool, Workspace};
 
 /// Stable pane identifiers, in inspector order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -258,52 +259,144 @@ fn crop_pane(ui: &mut Ui, ws: &mut Workspace) {
         );
         return;
     };
-    section(ui, "Flatbed", |ui| {
-        option_row(ui, "Preset", |ui| {
-            ComboBox::from_id_salt("crop.preset")
-                .selected_text(ws.crop_preset.label())
-                .show_ui(ui, |ui| {
-                    for preset in Preset::ALL.into_iter().filter(|p| p.fits(bounds)) {
-                        if ui
-                            .selectable_label(ws.crop_preset == preset, preset.label())
-                            .clicked()
-                        {
-                            ws.apply_preset(preset);
+    if ws.sub_crops_enabled() {
+        sub_crop_tools(ui, ws);
+    } else {
+        section(ui, "Flatbed", |ui| {
+            option_row(ui, "Preset", |ui| {
+                ComboBox::from_id_salt("crop.preset")
+                    .selected_text(ws.crop_preset.label())
+                    .show_ui(ui, |ui| {
+                        for preset in Preset::ALL.into_iter().filter(|p| p.fits(bounds)) {
+                            if ui
+                                .selectable_label(ws.crop_preset == preset, preset.label())
+                                .clicked()
+                            {
+                                ws.apply_preset(preset);
+                            }
                         }
-                    }
-                })
-                .response
+                    })
+                    .response
+            });
         });
-    });
-    section(ui, "Position and size", |ui| {
-        let area = ws.scan_area().unwrap_or(bounds);
-        for (label, field, value, max) in [
-            ("X", Field::X, area.x, bounds.x + bounds.width),
-            ("Y", Field::Y, area.y, bounds.y + bounds.height),
-            ("Width", Field::Width, area.width, bounds.width),
-            ("Height", Field::Height, area.height, bounds.height),
+    }
+
+    let selected = ws.crop.as_ref().map_or(Selected::Main, |c| c.selected);
+    let heading = match (selected, &ws.crop) {
+        (Selected::Sub(id), Some(crops)) => {
+            format!("Sub-crop {}", crops.number(id).unwrap_or(0))
+        }
+        _ if ws.sub_crops_enabled() => "Main crop".to_owned(),
+        _ => "Position and size".to_owned(),
+    };
+    section(ui, &heading, |ui| {
+        let area = match (&ws.crop, selected) {
+            (Some(crops), Selected::Sub(_)) => crops.selected_local(),
+            (Some(crops), Selected::Main) => crops.main,
+            (None, _) => ws.scan_area().unwrap_or(bounds),
+        };
+        if matches!(selected, Selected::Sub(_)) {
+            hint(ui, "Measured from the main crop's top-left corner.");
+        }
+        for (label, field, value) in [
+            ("X", Field::X, area.x),
+            ("Y", Field::Y, area.y),
+            ("Width", Field::Width, area.width),
+            ("Height", Field::Height, area.height),
         ] {
             option_row(ui, label, |ui| {
                 let mut edited = value;
                 let response = ui.add(
                     DragValue::new(&mut edited)
-                        .range(0.0..=max)
+                        .range(0.0..=bounds.width.max(bounds.height) * 2.0)
                         .speed(0.1)
                         .fixed_decimals(1)
                         .suffix(" mm"),
                 );
                 if response.changed() {
-                    ws.set_crop(crop::set_field(area, field, edited, bounds));
+                    ws.crop_field(field, edited);
                 }
                 response
             });
         }
+        if ws.sub_crops_enabled() && selected == Selected::Main {
+            option_row(ui, "Angle", |ui| {
+                let mut angle = ws.crop.as_ref().map_or(0.0, |c| c.angle);
+                let response = ui.add(
+                    DragValue::new(&mut angle)
+                        .range(-45.0..=45.0)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix("°"),
+                );
+                if response.changed() {
+                    ws.edit_crop(|crops, bounds| crops.rotate_to(angle, bounds));
+                }
+                response
+            });
+        }
+        if let Selected::Sub(_) = selected {
+            ui.horizontal(|ui| {
+                if ui.button("Remove sub-crop").clicked() {
+                    ws.remove_selected_sub_crop();
+                }
+                if ui.button("Select main crop").clicked() {
+                    ws.select_crop(Selected::Main);
+                }
+            });
+        }
+        if let Some(reason) = ws.capture_blocker() {
+            invalid(ui, &reason);
+        }
         ui.add_space(GAP / 2.0);
         hint(
             ui,
-            "Drag on the preview to draw or move the crop. With the canvas focused, arrow keys move it 0.1 mm, or 1 mm with Shift.",
+            "Drag on the preview to move or resize the selected crop. With the canvas focused, arrow keys move it 0.1 mm, or 1 mm with Shift.",
         );
     });
+}
+
+fn sub_crop_tools(ui: &mut Ui, ws: &mut Workspace) {
+    section(ui, "Crops", |ui| {
+        let ready = ws.preview.is_some();
+        ui.horizontal(|ui| {
+            let draw = ui.add_enabled(
+                ready,
+                egui::Button::selectable(ws.crop_tool == CropTool::DrawCrop, "Draw crop"),
+            );
+            if draw.clicked() {
+                ws.crop_tool = toggle(ws.crop_tool, CropTool::DrawCrop);
+            }
+            let add = ui.add_enabled(
+                ready && ws.crop.is_some(),
+                egui::Button::selectable(ws.crop_tool == CropTool::AddSubCrop, "Add sub-crop"),
+            );
+            if add.clicked() {
+                ws.crop_tool = toggle(ws.crop_tool, CropTool::AddSubCrop);
+            }
+        });
+        if !ready {
+            hint(ui, "Preview the film to draw crops.");
+            return;
+        }
+        let count = ws.crop.as_ref().map_or(0, |c| c.subs.len());
+        let text = match (ws.crop_tool, count) {
+            (CropTool::DrawCrop, _) => "Drag on the preview to draw the main crop.".to_owned(),
+            (CropTool::AddSubCrop, _) => "Drag inside the main crop to add a sub-crop.".to_owned(),
+            (_, 0) => "No sub-crops: Scan captures the main crop as one image.".to_owned(),
+            (_, 1) => "1 sub-crop: Scan produces one image.".to_owned(),
+            (_, n) => format!("{n} sub-crops: one Scan produces {n} images, in order."),
+        };
+        ui.label(RichText::new(text).color(tokens().text));
+    });
+}
+
+fn toggle(current: CropTool, tool: CropTool) -> CropTool {
+    if current == tool {
+        CropTool::Select
+    } else {
+        tool
+    }
 }
 
 fn color_pane(ui: &mut Ui) {

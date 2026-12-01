@@ -11,9 +11,10 @@ use eframe::egui::{
 use super::components::{ButtonState, action_button, focus_ring, hint};
 use super::display::{DISPLAY_MAX_SIDE, THUMBNAIL_MAX_SIDE, color_image};
 use super::theme::{self, tokens};
-use crate::crop::{self, DragTarget, Handle, Viewport};
+use crate::crop::{self, HANDLE_HIT, Handle, Viewport};
+use crate::crop_set::{CropSet, Selected};
 use crate::scanner::{Area, ScanImage};
-use crate::workspace::{View, Workspace};
+use crate::workspace::{CropTool, View, Workspace};
 
 /// GPU textures for the preview and captures, rebuilt only when they change.
 #[derive(Default)]
@@ -71,17 +72,27 @@ impl Textures {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum DragKind {
-    Crop(DragTarget),
-    Draw,
     Pan,
+    /// A new main crop from an anchor in source mm.
+    Draw,
+    /// A new sub-crop from an anchor in local mm.
+    AddSub {
+        anchor: (f64, f64),
+    },
+    MoveMain,
+    ResizeMain(Handle),
+    MoveSub(u64),
+    ResizeSub(u64, Handle),
+    Rotate,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Drag {
     kind: DragKind,
-    start_area: Area,
+    /// The crop set when the drag started; edits apply to a copy of it.
+    start: Option<CropSet>,
     start_mm: (f64, f64),
 }
 
@@ -92,6 +103,8 @@ pub struct CanvasState {
     zoom: Option<f32>,
     pan: Vec2,
     drag: Option<Drag>,
+    /// The rectangle being drawn, in source mm corners.
+    draft: Option<[(f64, f64); 4]>,
     view: Option<View>,
     viewport: Option<Viewport>,
 }
@@ -354,13 +367,48 @@ fn empty_state(ui: &mut Ui, ws: &mut Workspace, rect: Rect) {
     }
 }
 
-fn cursor_for(target: DragTarget) -> CursorIcon {
-    match target {
-        DragTarget::Move => CursorIcon::Move,
-        DragTarget::Handle(Handle::N | Handle::S) => CursorIcon::ResizeVertical,
-        DragTarget::Handle(Handle::E | Handle::W) => CursorIcon::ResizeHorizontal,
-        DragTarget::Handle(Handle::NE | Handle::SW) => CursorIcon::ResizeNeSw,
-        DragTarget::Handle(Handle::NW | Handle::SE) => CursorIcon::ResizeNwSe,
+fn cursor_for(handle: Handle) -> CursorIcon {
+    match handle {
+        Handle::N | Handle::S => CursorIcon::ResizeVertical,
+        Handle::E | Handle::W => CursorIcon::ResizeHorizontal,
+        Handle::NE | Handle::SW => CursorIcon::ResizeNeSw,
+        Handle::NW | Handle::SE => CursorIcon::ResizeNwSe,
+    }
+}
+
+fn screen_of(view: &Viewport, crops: &CropSet, u: f64, v: f64) -> egui::Pos2 {
+    let (x, y) = crops.to_source(u, v);
+    view.to_screen(x, y)
+}
+
+/// The handle of a local rectangle under the pointer.
+fn handle_at(view: &Viewport, crops: &CropSet, local: Area, pointer: egui::Pos2) -> Option<Handle> {
+    Handle::ALL.into_iter().find(|handle| {
+        let (u, v) = handle.position(local);
+        screen_of(view, crops, u, v).distance(pointer) <= HANDLE_HIT
+    })
+}
+
+/// Distance of the rotation handle above the main crop's top edge.
+const ROTATE_OFFSET: f32 = 26.0;
+
+/// The rotation handle and the top-centre point it hangs from.
+fn rotation_handle(view: &Viewport, crops: &CropSet) -> (egui::Pos2, egui::Pos2) {
+    let top = screen_of(view, crops, crops.main.width / 2.0, 0.0);
+    let up = (screen_of(view, crops, crops.main.width / 2.0, -1.0) - top).normalized();
+    (top + up * ROTATE_OFFSET, top)
+}
+
+fn angle_about(centre: egui::Pos2, point: egui::Pos2) -> f64 {
+    f64::from((point.y - centre.y).atan2(point.x - centre.x)).to_degrees()
+}
+
+fn local_rect(a: (f64, f64), b: (f64, f64)) -> Area {
+    Area {
+        x: a.0.min(b.0),
+        y: a.1.min(b.1),
+        width: (a.0 - b.0).abs(),
+        height: (a.1 - b.1).abs(),
     }
 }
 
@@ -373,8 +421,10 @@ fn crop_interaction(
 ) {
     let Some(bounds) = ws.bounds() else { return };
     let editable = ws.preview.is_some();
+    let sub_crops = ws.sub_crops_enabled();
 
-    // Keyboard: arrows nudge the crop while the canvas has focus.
+    // Keyboard: arrows nudge the selected crop while the canvas has focus;
+    // Delete removes a selected sub-crop.
     if response.clicked() || response.drag_started() {
         response.request_focus();
     }
@@ -406,131 +456,236 @@ fn crop_interaction(
                     ws.nudge_crop(dx, dy, shifted);
                 }
             }
+            if ui.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Delete)
+                    || i.consume_key(Modifiers::NONE, Key::Backspace)
+            }) {
+                ws.remove_selected_sub_crop();
+            }
         }
     }
 
-    // Pointer.
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
-    let crop_area = ws.crop;
+    // Hover cursor.
     if editable
         && state.drag.is_none()
-        && let (Some(pointer), Some(area)) = (response.hover_pos(), crop_area)
-        && let Some(target) = view.hit_test(area, pointer)
+        && ws.crop_tool == CropTool::Select
+        && let (Some(pointer), Some(crops)) = (response.hover_pos(), &ws.crop)
     {
-        ui.ctx().set_cursor_icon(cursor_for(target));
+        let (x, y) = view.to_mm(pointer);
+        let icon = if sub_crops
+            && crops.selected == Selected::Main
+            && rotation_handle(view, crops).0.distance(pointer) <= HANDLE_HIT
+        {
+            Some(CursorIcon::Alias)
+        } else if let Some(handle) = handle_at(view, crops, crops.selected_local(), pointer) {
+            Some(cursor_for(handle))
+        } else {
+            crops.pick(x, y).map(|_| CursorIcon::Move)
+        };
+        if let Some(icon) = icon {
+            ui.ctx().set_cursor_icon(icon);
+        }
+    } else if editable && ws.crop_tool != CropTool::Select && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
     }
+
+    // A plain click selects the crop under the pointer.
+    if response.clicked()
+        && editable
+        && ws.crop_tool == CropTool::Select
+        && let Some(pointer) = pointer
+        && let Some(crops) = &ws.crop
+    {
+        let (x, y) = view.to_mm(pointer);
+        if let Some(selected) = crops.pick(x, y) {
+            ws.select_crop(selected);
+        }
+    }
+
     // Hit-test where the button went down: by the time egui reports a drag,
     // the pointer has moved past its threshold and may have left a handle.
     let press_origin = ui.input(|i| i.pointer.press_origin());
     if response.drag_started()
-        && let Some(pointer) = press_origin.or(pointer)
+        && let Some(press) = press_origin.or(pointer)
     {
-        let start_mm = view.to_mm(pointer);
+        let start_mm = view.to_mm(press);
         let secondary = ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
+        let inside_bounds = start_mm.0 >= bounds.x
+            && start_mm.0 <= bounds.x + bounds.width
+            && start_mm.1 >= bounds.y
+            && start_mm.1 <= bounds.y + bounds.height;
+        let crops = ws.crop.clone();
         let kind = if secondary || !editable {
             Some(DragKind::Pan)
-        } else if let Some(target) = crop_area.and_then(|a| view.hit_test(a, pointer)) {
-            Some(DragKind::Crop(target))
         } else {
-            let inside = start_mm.0 >= bounds.x
-                && start_mm.0 <= bounds.x + bounds.width
-                && start_mm.1 >= bounds.y
-                && start_mm.1 <= bounds.y + bounds.height;
-            inside.then_some(DragKind::Draw)
+            match (ws.crop_tool, &crops) {
+                (CropTool::DrawCrop, _) => inside_bounds.then_some(DragKind::Draw),
+                (CropTool::AddSubCrop, Some(crops)) => Some(DragKind::AddSub {
+                    anchor: crops.to_local(start_mm.0, start_mm.1),
+                }),
+                (CropTool::AddSubCrop, None) => None,
+                (CropTool::Select, None) => inside_bounds.then_some(DragKind::Draw),
+                (CropTool::Select, Some(crops)) => {
+                    let rotate = sub_crops
+                        && crops.selected == Selected::Main
+                        && rotation_handle(view, crops).0.distance(press) <= HANDLE_HIT;
+                    let handle = handle_at(view, crops, crops.selected_local(), press);
+                    if rotate {
+                        Some(DragKind::Rotate)
+                    } else if let Some(handle) = handle {
+                        Some(match crops.selected {
+                            Selected::Main => DragKind::ResizeMain(handle),
+                            Selected::Sub(id) => DragKind::ResizeSub(id, handle),
+                        })
+                    } else {
+                        match crops.pick(start_mm.0, start_mm.1) {
+                            Some(Selected::Sub(id)) => {
+                                ws.select_crop(Selected::Sub(id));
+                                Some(DragKind::MoveSub(id))
+                            }
+                            Some(Selected::Main) => {
+                                ws.select_crop(Selected::Main);
+                                Some(DragKind::MoveMain)
+                            }
+                            None => inside_bounds.then_some(DragKind::Draw),
+                        }
+                    }
+                }
+            }
         };
         state.drag = kind.map(|kind| Drag {
             kind,
-            start_area: crop_area.unwrap_or(bounds),
+            start: ws.crop.clone(),
             start_mm,
         });
     }
+
     if response.dragged()
-        && let (Some(drag), Some(pointer)) = (state.drag, pointer)
+        && let (Some(drag), Some(pointer)) = (state.drag.clone(), pointer)
     {
         let now = view.to_mm(pointer);
         let (dx, dy) = (now.0 - drag.start_mm.0, now.1 - drag.start_mm.1);
+        let edit = |ws: &mut Workspace, apply: &dyn Fn(&mut CropSet)| {
+            if let Some(mut crops) = drag.start.clone() {
+                apply(&mut crops);
+                ws.edit_crop(|current, _| {
+                    let selected = current.selected;
+                    *current = crops;
+                    current.selected = selected;
+                });
+            }
+        };
         match drag.kind {
             DragKind::Pan => {
                 state.zoom = Some(view.zoom);
                 state.pan = view.pan + response.drag_delta();
             }
-            DragKind::Crop(DragTarget::Move) => {
-                ws.set_crop(crop::move_by(drag.start_area, dx, dy, bounds));
-            }
-            DragKind::Crop(DragTarget::Handle(handle)) => {
-                ws.set_crop(crop::resize(drag.start_area, handle, dx, dy, bounds));
-            }
             DragKind::Draw => {
-                let (x0, x1) = (drag.start_mm.0.min(now.0), drag.start_mm.0.max(now.0));
-                let (y0, y1) = (drag.start_mm.1.min(now.1), drag.start_mm.1.max(now.1));
-                if x1 - x0 >= crop::MIN_SIZE_MM && y1 - y0 >= crop::MIN_SIZE_MM {
-                    ws.set_crop(Area {
-                        x: x0,
-                        y: y0,
-                        width: x1 - x0,
-                        height: y1 - y0,
-                    });
+                let rect = local_rect(drag.start_mm, now);
+                state.draft = Some([
+                    (rect.x, rect.y),
+                    (rect.x + rect.width, rect.y),
+                    (rect.x + rect.width, rect.y + rect.height),
+                    (rect.x, rect.y + rect.height),
+                ]);
+                if rect.width >= crop::MIN_SIZE_MM && rect.height >= crop::MIN_SIZE_MM {
+                    ws.set_crop(rect);
+                }
+            }
+            DragKind::AddSub { anchor } => {
+                if let Some(crops) = &ws.crop {
+                    let rect = local_rect(anchor, crops.to_local(now.0, now.1));
+                    state.draft = Some(crops.corners_of(rect));
+                }
+            }
+            DragKind::MoveMain => edit(ws, &|c| c.move_main(dx, dy, bounds)),
+            DragKind::ResizeMain(handle) => edit(ws, &|c| c.resize_main(handle, dx, dy, bounds)),
+            DragKind::MoveSub(id) => edit(ws, &|c| c.move_sub(id, dx, dy)),
+            DragKind::ResizeSub(id, handle) => edit(ws, &|c| c.resize_sub(id, handle, dx, dy)),
+            DragKind::Rotate => {
+                if let Some(start) = &drag.start {
+                    let (cx, cy) = start.centre();
+                    let centre = view.to_screen(cx, cy);
+                    let press = view.to_screen(drag.start_mm.0, drag.start_mm.1);
+                    let turn = angle_about(centre, pointer) - angle_about(centre, press);
+                    let angle = start.angle + turn;
+                    edit(ws, &|c| c.rotate_to(angle, bounds));
                 }
             }
         }
     }
+
     if response.drag_stopped() {
+        if let Some(Drag {
+            kind: DragKind::AddSub { anchor },
+            ..
+        }) = &state.drag
+            && let (Some(pointer), Some(crops)) = (pointer, &ws.crop)
+        {
+            let (x, y) = view.to_mm(pointer);
+            let rect = local_rect(*anchor, crops.to_local(x, y));
+            if rect.width >= crop::MIN_SIZE_MM && rect.height >= crop::MIN_SIZE_MM {
+                ws.add_sub_crop(rect);
+            }
+        }
+        if ws.crop_tool != CropTool::Select
+            && matches!(
+                state.drag.as_ref().map(|d| &d.kind),
+                Some(DragKind::Draw | DragKind::AddSub { .. })
+            )
+        {
+            ws.crop_tool = CropTool::Select;
+        }
         state.drag = None;
+        state.draft = None;
     }
 
-    if let Some(area) = ws.crop
-        && editable
-    {
-        paint_crop(ui, view, area, response.has_focus());
+    if editable && let Some(crops) = &ws.crop {
+        paint_crops(ui, view, crops, bounds, sub_crops, response.has_focus());
+    }
+    if let Some(draft) = state.draft {
+        paint_draft(ui, view, draft);
     }
 }
 
-fn paint_crop(ui: &Ui, view: &Viewport, area: Area, focused: bool) {
-    let t = tokens();
-    let painter = ui.painter_at(view.canvas);
-    let crop_rect = view.area_rect(area);
-    let image_rect = view.area_rect(view.bounds);
-    // Dim everything outside the crop.
-    let shade = Color32::from_black_alpha(120);
-    for band in [
-        Rect::from_min_max(
-            image_rect.min,
-            egui::pos2(image_rect.max.x, crop_rect.min.y),
-        ),
-        Rect::from_min_max(
-            egui::pos2(image_rect.min.x, crop_rect.max.y),
-            image_rect.max,
-        ),
-        Rect::from_min_max(
-            egui::pos2(image_rect.min.x, crop_rect.min.y),
-            egui::pos2(crop_rect.min.x, crop_rect.max.y),
-        ),
-        Rect::from_min_max(
-            egui::pos2(crop_rect.max.x, crop_rect.min.y),
-            egui::pos2(image_rect.max.x, crop_rect.max.y),
-        ),
-    ] {
-        if band.is_positive() {
-            painter.rect_filled(band, 0.0, shade);
-        }
+fn polygon(view: &Viewport, corners: [(f64, f64); 4]) -> Vec<egui::Pos2> {
+    corners
+        .iter()
+        .map(|(x, y)| view.to_screen(*x, *y))
+        .collect()
+}
+
+fn outline(painter: &egui::Painter, points: &[egui::Pos2], stroke: Stroke, dashed: bool) {
+    let mut closed = points.to_vec();
+    closed.push(points[0]);
+    if dashed {
+        painter.extend(Shape::dashed_line(&closed, stroke, 6.0, 4.0));
+    } else {
+        painter.add(Shape::line(closed, stroke));
     }
-    // A dark under-stroke keeps the accent border legible on light scans.
-    painter.rect_stroke(
-        crop_rect,
-        0.0,
-        Stroke::new(3.0, Color32::from_black_alpha(160)),
-        StrokeKind::Middle,
-    );
-    painter.rect_stroke(
-        crop_rect,
-        0.0,
-        Stroke::new(if focused { 2.0 } else { 1.5 }, t.accent),
-        StrokeKind::Middle,
-    );
+}
+
+fn label(
+    painter: &egui::Painter,
+    at: egui::Pos2,
+    text: String,
+    fill: Color32,
+    colour: Color32,
+    clip: Rect,
+) {
+    let galley = painter.layout_no_wrap(text, theme::small(), colour);
+    let pos = egui::pos2(at.x, (at.y - galley.size().y - 6.0).max(clip.top() + 2.0));
+    let bg = Rect::from_min_size(pos, galley.size() + Vec2::new(8.0, 2.0));
+    painter.rect_filled(bg, 2.0, fill);
+    painter.galley(pos + Vec2::new(4.0, 1.0), galley, colour);
+}
+
+fn paint_handles(painter: &egui::Painter, view: &Viewport, crops: &CropSet, local: Area) {
+    let t = tokens();
     for handle in Handle::ALL {
-        let (x, y) = handle.position(area);
-        let centre = view.to_screen(x, y);
-        let r = Rect::from_center_size(centre, Vec2::splat(8.0));
+        let (u, v) = handle.position(local);
+        let r = Rect::from_center_size(screen_of(view, crops, u, v), Vec2::splat(8.0));
         painter.rect_filled(r, CornerRadius::ZERO, t.accent);
         painter.rect_stroke(
             r,
@@ -539,11 +694,166 @@ fn paint_crop(ui: &Ui, view: &Viewport, area: Area, focused: bool) {
             StrokeKind::Inside,
         );
     }
-    let label = format!("Crop · {:.1} × {:.1} mm", area.width, area.height);
-    let galley = painter.layout_no_wrap(label, theme::small(), t.on_accent);
-    let pos = crop_rect.left_top() + Vec2::new(0.0, -galley.size().y - 6.0);
-    let pos = egui::pos2(pos.x, pos.y.max(view.canvas.top() + 2.0));
-    let bg = Rect::from_min_size(pos, galley.size() + Vec2::new(2.0 * 4.0, 2.0 * 1.0));
-    painter.rect_filled(bg, 2.0, t.accent);
-    painter.galley(pos + Vec2::new(4.0, 1.0), galley, t.on_accent);
+}
+
+fn paint_crops(
+    ui: &Ui,
+    view: &Viewport,
+    crops: &CropSet,
+    bounds: Area,
+    sub_crops: bool,
+    focused: bool,
+) {
+    let t = tokens();
+    let painter = ui.painter_at(view.canvas);
+    let under = Stroke::new(3.0, Color32::from_black_alpha(160));
+    let main_points = polygon(view, crops.corners());
+    let main_selected = crops.selected == Selected::Main;
+
+    // Dim outside an unrotated main crop.
+    if !crops.is_rotated() {
+        let crop_rect = view.area_rect(crops.main);
+        let image_rect = view.area_rect(bounds);
+        let shade = Color32::from_black_alpha(120);
+        for band in [
+            Rect::from_min_max(
+                image_rect.min,
+                egui::pos2(image_rect.max.x, crop_rect.min.y),
+            ),
+            Rect::from_min_max(
+                egui::pos2(image_rect.min.x, crop_rect.max.y),
+                image_rect.max,
+            ),
+            Rect::from_min_max(
+                egui::pos2(image_rect.min.x, crop_rect.min.y),
+                egui::pos2(crop_rect.min.x, crop_rect.max.y),
+            ),
+            Rect::from_min_max(
+                egui::pos2(crop_rect.max.x, crop_rect.min.y),
+                egui::pos2(image_rect.max.x, crop_rect.max.y),
+            ),
+        ] {
+            if band.is_positive() {
+                painter.rect_filled(band, 0.0, shade);
+            }
+        }
+    }
+
+    // Main crop: dashed and labelled when it holds sub-crops (film), solid
+    // otherwise. A dark under-stroke keeps it legible on light scans.
+    let fits = crops.fits(bounds);
+    let main_colour = if !fits {
+        t.error
+    } else if main_selected {
+        t.accent
+    } else {
+        Color32::from_rgb(0xE4, 0xE7, 0xE3)
+    };
+    let width = if main_selected && focused { 2.0 } else { 1.5 };
+    outline(&painter, &main_points, under, false);
+    outline(
+        &painter,
+        &main_points,
+        Stroke::new(width, main_colour),
+        sub_crops,
+    );
+    let main_label = if sub_crops {
+        let count = crops.subs.len();
+        let rotation = if crops.is_rotated() {
+            format!(" · {:.1}°", crops.angle)
+        } else {
+            String::new()
+        };
+        format!(
+            "Main crop · {count} sub-crop{}{rotation}",
+            if count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "Crop · {:.1} × {:.1} mm",
+            crops.main.width, crops.main.height
+        )
+    };
+    let (label_fill, label_text) = if main_selected {
+        (t.accent, t.on_accent)
+    } else {
+        (t.window, t.text)
+    };
+    let top_left = main_points
+        .iter()
+        .copied()
+        .fold(main_points[0], |a, b| if b.y < a.y { b } else { a });
+    label(
+        &painter,
+        top_left,
+        if fits {
+            main_label
+        } else {
+            "Main crop · outside the scan area".into()
+        },
+        if fits { label_fill } else { t.error },
+        if fits { label_text } else { t.on_accent },
+        view.canvas,
+    );
+
+    // Sub-crops, numbered in creation order.
+    for sub in &crops.subs {
+        let number = crops.number(sub.id).unwrap_or(0);
+        let inside = crops.sub_is_inside(sub);
+        let selected = crops.selected == Selected::Sub(sub.id);
+        let points = polygon(view, crops.corners_of(sub.area));
+        let colour = if !inside {
+            t.error
+        } else if selected {
+            t.accent
+        } else {
+            t.text
+        };
+        outline(&painter, &points, under, false);
+        outline(
+            &painter,
+            &points,
+            Stroke::new(if selected { 2.0 } else { 1.5 }, colour),
+            !inside,
+        );
+        let tag = if inside {
+            number.to_string()
+        } else {
+            format!("{number} · Outside")
+        };
+        let (fill, text) = if selected || !inside {
+            (colour, t.on_accent)
+        } else {
+            (t.window.gamma_multiply(0.9), t.text)
+        };
+        let galley = painter.layout_no_wrap(tag, theme::small(), text);
+        let at = points[0] + Vec2::new(4.0, 4.0);
+        painter.rect_filled(
+            Rect::from_min_size(at, galley.size() + Vec2::new(8.0, 2.0)),
+            2.0,
+            fill,
+        );
+        painter.galley(at + Vec2::new(4.0, 1.0), galley, text);
+    }
+
+    // Handles for the selection, plus the rotation handle on the main crop.
+    paint_handles(&painter, view, crops, crops.selected_local());
+    if sub_crops && main_selected {
+        let (knob, top) = rotation_handle(view, crops);
+        painter.line_segment([top, knob], Stroke::new(1.5, t.accent));
+        painter.circle_filled(knob, 5.5, t.accent);
+        painter.circle_stroke(knob, 5.5, Stroke::new(1.0, t.on_accent));
+    }
+}
+
+fn paint_draft(ui: &Ui, view: &Viewport, corners: [(f64, f64); 4]) {
+    let t = tokens();
+    let painter = ui.painter_at(view.canvas);
+    let points = polygon(view, corners);
+    painter.add(Shape::convex_polygon(
+        points.clone(),
+        t.accent.gamma_multiply(0.12),
+        Stroke::NONE,
+    ));
+    outline(&painter, &points, Stroke::new(1.5, t.accent), true);
 }

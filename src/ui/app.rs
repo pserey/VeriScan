@@ -250,8 +250,16 @@ fn idle_summary(ws: &Workspace) -> Option<String> {
             let px = |mm: f64| (mm / 25.4 * dpi).round();
             let (w, h) = (px(area.width), px(area.height));
             let bytes = w * h * channels * f64::from(depth) / 8.0;
+            // With sub-crops, the dimensions are the main crop's acquisition.
+            let subs = match &ws.crop {
+                Some(crops) if ws.sub_crops_enabled() => match crops.subs.len() {
+                    1 => " · 1 sub-crop".to_owned(),
+                    n => format!(" · {n} sub-crops"),
+                },
+                _ => String::new(),
+            };
             Some(format!(
-                "{:.1} × {:.1} mm · {w:.0} × {h:.0} px · {dpi:.0} dpi · {}",
+                "{:.1} × {:.1} mm · {w:.0} × {h:.0} px · {dpi:.0} dpi · {}{subs}",
                 area.width,
                 area.height,
                 format_bytes(bytes)
@@ -310,6 +318,10 @@ fn footer_status(ui: &mut Ui, ws: &Workspace) {
             NoticeLevel::Error => t.error,
         };
         ui.add(egui::Label::new(RichText::new(&notice.text).color(colour)).truncate());
+    } else if let Some(reason) = ws.capture_blocker()
+        && ws.view == View::Preview
+    {
+        ui.add(egui::Label::new(RichText::new(reason).color(t.warning)).truncate());
     } else if let Some(summary) = idle_summary(ws) {
         ui.add(
             egui::Label::new(

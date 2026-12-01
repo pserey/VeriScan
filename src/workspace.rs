@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use crate::crop::{self, Preset};
+use crate::crop::{Field, Preset};
+use crate::crop_set::{self, CropSet, Selected};
 use crate::export;
+use crate::extract;
 use crate::prefs::{self, DeviceRef, InputPrefs, Prefs};
 use crate::scanner::{
     Area, Capabilities, DeviceSummary, Event, JobId, JobKind, JobOutcome, Phase, PreviewDpi,
@@ -20,6 +22,7 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusPhase {
     Device(Phase),
+    ProcessingCrops,
     SavingFiles,
 }
 
@@ -27,6 +30,7 @@ impl StatusPhase {
     pub fn label(self) -> &'static str {
         match self {
             StatusPhase::Device(phase) => phase.label(),
+            StatusPhase::ProcessingCrops => "Processing crops",
             StatusPhase::SavingFiles => "Saving files",
         }
     }
@@ -127,6 +131,18 @@ pub struct Capture {
     pub saved_to: Option<PathBuf>,
 }
 
+/// What a primary drag on the preview does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CropTool {
+    /// Select, move, resize, and rotate existing crops.
+    #[default]
+    Select,
+    /// Draw a new main crop, then return to Select.
+    DrawCrop,
+    /// Draw a sub-crop inside the main crop, then return to Select.
+    AddSubCrop,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Preview,
@@ -153,8 +169,9 @@ pub struct Workspace {
 
     pub preview_dpi: PreviewDpi,
     pub preview: Option<PreviewImage>,
-    pub crop: Option<Area>,
+    pub crop: Option<CropSet>,
     pub crop_preset: Preset,
+    pub crop_tool: CropTool,
 
     pub job: Option<JobStatus>,
     pub session: Vec<Capture>,
@@ -166,6 +183,9 @@ pub struct Workspace {
     next_revision: u64,
     next_capture: u64,
     export_results: Option<Receiver<ExportResult>>,
+    /// The crop set of the running Scan, when its output needs extraction.
+    scan_crops: Option<CropSet>,
+    extraction: Option<Receiver<Result<Vec<ScanImage>, extract::ExtractError>>>,
 }
 
 impl Workspace {
@@ -196,6 +216,7 @@ impl Workspace {
             preview: None,
             crop: None,
             crop_preset: Preset::FullArea,
+            crop_tool: CropTool::Select,
             job: None,
             session: Vec::new(),
             selected: None,
@@ -205,6 +226,8 @@ impl Workspace {
             next_revision: 0,
             next_capture: 0,
             export_results: None,
+            scan_crops: None,
+            extraction: None,
         };
         workspace.refresh();
         workspace
@@ -225,7 +248,27 @@ impl Workspace {
     }
 
     pub fn can_scan(&self) -> bool {
-        self.device_ready() && !self.is_busy()
+        self.device_ready() && !self.is_busy() && self.capture_blocker().is_none()
+    }
+
+    /// Why Scan is unavailable for the current crop, if it is.
+    pub fn capture_blocker(&self) -> Option<String> {
+        let (crops, bounds) = (self.crop.as_ref()?, self.bounds()?);
+        crops.capture_blocker(bounds)
+    }
+
+    /// Sub-crops and rotation apply to transparency sources.
+    pub fn sub_crops_enabled(&self) -> bool {
+        crop_set::is_transparency(
+            self.device
+                .as_ref()
+                .and_then(|d| d.settings.source.as_deref()),
+        )
+    }
+
+    /// The main crop's own rectangle (unrotated), in source mm.
+    pub fn crop_area(&self) -> Option<Area> {
+        self.crop.as_ref().map(|c| c.main)
     }
 
     pub fn can_save(&self) -> bool {
@@ -248,7 +291,10 @@ impl Workspace {
 
     /// The area the next Scan acquires.
     pub fn scan_area(&self) -> Option<Area> {
-        self.crop.or_else(|| self.bounds())
+        self.crop
+            .as_ref()
+            .map(CropSet::bounds)
+            .or_else(|| self.bounds())
     }
 
     // ----- discovery and device -------------------------------------------
@@ -371,11 +417,28 @@ impl Workspace {
 
     // ----- crop -------------------------------------------------------------
 
+    /// Replaces the main crop with an axis-aligned rectangle, as drawn.
+    /// Sub-crops keep their local geometry and may end up outside.
     pub fn set_crop(&mut self, area: Area) {
-        if let Some(bounds) = self.bounds() {
-            self.crop = Some(crop::clamp(area, bounds));
-            self.crop_preset = Preset::Manual;
+        let Some(bounds) = self.bounds() else { return };
+        let area = crate::crop::clamp(area, bounds);
+        match &mut self.crop {
+            Some(crops) => {
+                crops.main = area;
+                crops.angle = 0.0;
+                crops.selected = Selected::Main;
+            }
+            None => self.crop = Some(CropSet::new(area)),
         }
+        self.crop_preset = Preset::Manual;
+    }
+
+    /// Applies an edit to the crop set with the source bounds.
+    pub fn edit_crop(&mut self, edit: impl FnOnce(&mut CropSet, Area)) {
+        let Some(bounds) = self.bounds() else { return };
+        let crops = self.crop.get_or_insert_with(|| CropSet::new(bounds));
+        edit(crops, bounds);
+        self.crop_preset = Preset::Manual;
     }
 
     pub fn apply_preset(&mut self, preset: Preset) {
@@ -383,15 +446,43 @@ impl Workspace {
         if !preset.fits(bounds) {
             return;
         }
-        let current = self.crop.unwrap_or(bounds);
-        self.crop = Some(preset.apply(current, bounds));
+        let current = self.crop_area().unwrap_or(bounds);
+        let area = preset.apply(current, bounds);
+        self.set_crop(area);
         self.crop_preset = preset;
     }
 
     pub fn nudge_crop(&mut self, dx: i8, dy: i8, large: bool) {
-        if let (Some(area), Some(bounds)) = (self.crop, self.bounds()) {
-            self.crop = Some(crop::nudge(area, dx, dy, large, bounds));
-            self.crop_preset = Preset::Manual;
+        if self.crop.is_some() {
+            self.edit_crop(|crops, bounds| crops.nudge(dx, dy, large, bounds));
+        }
+    }
+
+    /// A committed numeric edit of the selected crop.
+    pub fn crop_field(&mut self, field: Field, value: f64) {
+        self.edit_crop(|crops, bounds| crops.set_field(field, value, bounds));
+    }
+
+    /// Adds a sub-crop in the main crop's local mm and selects it.
+    pub fn add_sub_crop(&mut self, local: Area) {
+        if self.sub_crops_enabled() {
+            self.edit_crop(|crops, _| {
+                crops.add_sub(local);
+            });
+        }
+    }
+
+    pub fn remove_selected_sub_crop(&mut self) {
+        if let Some(crops) = &mut self.crop
+            && let Selected::Sub(id) = crops.selected
+        {
+            crops.remove_sub(id);
+        }
+    }
+
+    pub fn select_crop(&mut self, selected: Selected) {
+        if let Some(crops) = &mut self.crop {
+            crops.selected = selected;
         }
     }
 
@@ -421,8 +512,9 @@ impl Workspace {
         {
             self.clear_preview();
         }
-        match (self.crop, self.bounds()) {
-            (Some(area), Some(bounds)) => self.crop = Some(crop::clamp(area, bounds)),
+        let bounds = self.bounds();
+        match (&mut self.crop, bounds) {
+            (Some(crops), Some(bounds)) => crops.move_main(0.0, 0.0, bounds),
             (Some(_), None) => self.crop = None,
             _ => {}
         }
@@ -451,6 +543,8 @@ impl Workspace {
         if !self.can_scan() {
             return false;
         }
+        // One acquisition of the main crop's bounds; sub-crops are cut from it.
+        self.scan_crops = self.crop.clone().filter(CropSet::needs_extraction);
         let job = self.scanner.capture(self.scan_area());
         self.job = Some(JobStatus::new(
             Action::Scan,
@@ -524,6 +618,7 @@ impl Workspace {
         while let Some(event) = self.scanner.try_recv() {
             self.apply(event);
         }
+        self.poll_extraction();
         if let Some(rx) = &self.export_results
             && let Ok((id, result)) = rx.try_recv()
         {
@@ -654,25 +749,33 @@ impl Workspace {
                             revision: self.next_revision,
                         });
                         if self.crop.is_none() {
-                            self.crop = self.bounds();
+                            self.crop = self.bounds().map(CropSet::new);
                             self.crop_preset = Preset::FullArea;
                         }
                         self.view = View::Preview;
                     }
                     JobKind::Capture => {
-                        self.next_capture += 1;
-                        self.session.push(Capture {
-                            id: self.next_capture,
-                            image,
-                            saved_to: None,
-                        });
-                        self.selected = Some(self.next_capture);
-                        self.view = View::Captured;
+                        if let Some(crops) = self.scan_crops.take() {
+                            self.start_extraction(image, crops);
+                            return;
+                        }
+                        self.push_capture(image);
                     }
                 }
             }
             Event::JobFinished { job, outcome } => {
                 if !self.is_current(job) {
+                    return;
+                }
+                self.scan_crops = None;
+                if self.extraction.is_some()
+                    && outcome == JobOutcome::Completed
+                    && let Some(status) = &mut self.job
+                {
+                    // The scanner is done; the crops are still being cut.
+                    status.job = None;
+                    status.phase = StatusPhase::ProcessingCrops;
+                    status.progress = Progress::Indeterminate;
                     return;
                 }
                 self.job = None;
@@ -693,6 +796,60 @@ impl Workspace {
                 }
                 self.error(&context, &error);
             }
+        }
+    }
+
+    fn push_capture(&mut self, image: Arc<ScanImage>) {
+        self.next_capture += 1;
+        self.session.push(Capture {
+            id: self.next_capture,
+            image,
+            saved_to: None,
+        });
+        self.selected = Some(self.next_capture);
+        self.view = View::Captured;
+    }
+
+    /// Cuts the sub-crops from `raster` off the UI thread.
+    fn start_extraction(&mut self, raster: Arc<ScanImage>, crops: CropSet) {
+        let (tx, rx) = mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = extract::extract(&raster, &crops);
+            drop(raster);
+            let _ = tx.send(result);
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+        self.extraction = Some(rx);
+        if let Some(status) = &mut self.job {
+            status.phase = StatusPhase::ProcessingCrops;
+            status.progress = Progress::Indeterminate;
+        }
+    }
+
+    /// Appends every extracted image at once, or nothing on failure.
+    fn poll_extraction(&mut self) {
+        let Some(rx) = &self.extraction else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        self.extraction = None;
+        let scanner_done = self.job.as_ref().is_some_and(|j| j.job.is_none());
+        match result {
+            Ok(images) => {
+                for image in images {
+                    self.push_capture(Arc::new(image));
+                }
+            }
+            Err(error) => {
+                self.notice = Some(Notice {
+                    level: NoticeLevel::Error,
+                    text: format!("Could not cut the sub-crops: {error}. Nothing was added."),
+                });
+            }
+        }
+        if scanner_done {
+            self.job = None;
         }
     }
 
@@ -791,25 +948,29 @@ mod tests {
     fn workspace_preview_invalidation_rules() {
         let (mut ws, _) = opened();
         preview(&mut ws);
-        assert_eq!(ws.crop, ws.bounds(), "first preview starts at Full area");
+        assert_eq!(
+            ws.crop_area(),
+            ws.bounds(),
+            "first preview starts at Full area"
+        );
         ws.set_crop(Area {
             x: 10.0,
             y: 10.0,
             width: 50.0,
             height: 60.0,
         });
-        let edited = ws.crop;
+        let edited = ws.crop_area();
 
         // Capture dpi and depth keep the preview and crop.
         ws.set_resolution(300.0);
         ws.set_depth(16);
         settle(&mut ws);
         assert!(ws.preview.is_some());
-        assert_eq!(ws.crop, edited);
+        assert_eq!(ws.crop_area(), edited);
 
         // Retaking the preview keeps manual geometry and adds no page.
         preview(&mut ws);
-        assert_eq!(ws.crop, edited);
+        assert_eq!(ws.crop_area(), edited);
         assert!(ws.session.is_empty());
 
         // Mode clears the preview and its crop.
@@ -947,5 +1108,182 @@ mod tests {
         assert!(saved.starts_with(&dir) && saved.exists());
         assert_eq!(ws.notice.as_ref().unwrap().level, NoticeLevel::Info);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn film_preview(ws: &mut Workspace) {
+        ws.set_source("Transparency Adapter");
+        settle(ws);
+        ws.set_depth(16);
+        settle(ws);
+        assert!(ws.sub_crops_enabled());
+        preview(ws);
+    }
+
+    #[test]
+    fn sub_crop_workspace_one_capture_yields_items_in_creation_order() {
+        let (mut ws, control) = opened();
+        film_preview(&mut ws);
+        let before = control.acquisitions().len();
+        ws.set_crop(Area {
+            x: 2.0,
+            y: 10.0,
+            width: 30.0,
+            height: 120.0,
+        });
+        // Different sizes, gaps, and an overlap; created bottom first.
+        ws.add_sub_crop(Area {
+            x: 1.0,
+            y: 80.0,
+            width: 26.0,
+            height: 30.0,
+        });
+        ws.add_sub_crop(Area {
+            x: 2.0,
+            y: 2.0,
+            width: 24.0,
+            height: 20.0,
+        });
+        ws.add_sub_crop(Area {
+            x: 3.0,
+            y: 15.0,
+            width: 10.0,
+            height: 40.0,
+        });
+        ws.edit_crop(|crops, bounds| crops.rotate_to(2.0, bounds));
+        let expected_bounds = ws.crop.as_ref().unwrap().bounds();
+        assert!(ws.request_scan());
+        pump(&mut ws, |ws| !ws.is_busy());
+        assert!(ws.notice.is_none(), "{:?}", ws.notice);
+
+        let acquisitions = control.acquisitions();
+        assert_eq!(
+            acquisitions.len(),
+            before + 1,
+            "exactly one capture request"
+        );
+        let area = acquisitions.last().unwrap().area;
+        assert!((area.x - expected_bounds.x).abs() < 1e-6);
+        assert!((area.width - expected_bounds.width).abs() < 1e-6);
+        assert_eq!(ws.session.len(), 3);
+        let dpi = ws.session[0].image.dpi;
+        let px = |mm: f64| (mm / 25.4 * dpi).round() as u32;
+        let sizes: Vec<_> = ws
+            .session
+            .iter()
+            .map(|c| (c.image.width, c.image.height))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                (px(26.0), px(30.0)),
+                (px(24.0), px(20.0)),
+                (px(10.0), px(40.0))
+            ]
+        );
+        assert!(ws.session.iter().all(|c| c.image.bits_per_channel() == 16));
+        assert_eq!(
+            ws.selected,
+            Some(ws.session[2].id),
+            "last new item selected"
+        );
+    }
+
+    #[test]
+    fn sub_crop_workspace_zero_sub_crops_is_one_image() {
+        let (mut ws, _) = opened();
+        film_preview(&mut ws);
+        ws.set_crop(Area {
+            x: 2.0,
+            y: 10.0,
+            width: 30.0,
+            height: 40.0,
+        });
+        ws.edit_crop(|crops, bounds| crops.rotate_to(-3.0, bounds));
+        assert!(ws.request_scan());
+        pump(&mut ws, |ws| !ws.is_busy());
+        assert_eq!(ws.session.len(), 1);
+        let image = &ws.session[0].image;
+        let px = |mm: f64| (mm / 25.4 * image.dpi).round() as u32;
+        assert_eq!((image.width, image.height), (px(30.0), px(40.0)));
+    }
+
+    #[test]
+    fn sub_crop_workspace_outside_sub_crop_blocks_scan() {
+        let (mut ws, control) = opened();
+        film_preview(&mut ws);
+        ws.set_crop(Area {
+            x: 2.0,
+            y: 10.0,
+            width: 30.0,
+            height: 120.0,
+        });
+        ws.add_sub_crop(Area {
+            x: 1.0,
+            y: 90.0,
+            width: 20.0,
+            height: 20.0,
+        });
+        ws.edit_crop(|crops, bounds| crops.resize_main(crate::crop::Handle::S, 0.0, -60.0, bounds));
+        assert!(ws.capture_blocker().is_some());
+        let before = control.acquisitions().len();
+        assert!(!ws.request_scan());
+        assert_eq!(control.acquisitions().len(), before);
+        ws.remove_selected_sub_crop();
+        assert!(ws.capture_blocker().is_none() && ws.can_scan());
+    }
+
+    #[test]
+    fn sub_crop_workspace_extraction_error_appends_nothing() {
+        let (mut ws, _) = opened();
+        film_preview(&mut ws);
+        ws.set_crop(Area {
+            x: 2.0,
+            y: 10.0,
+            width: 30.0,
+            height: 50.0,
+        });
+        ws.add_sub_crop(Area {
+            x: 1.0,
+            y: 1.0,
+            width: 10.0,
+            height: 10.0,
+        });
+        ws.add_sub_crop(Area {
+            x: 1.0,
+            y: 20.0,
+            width: 10.0,
+            height: 10.0,
+        });
+        let crops = ws.crop.clone().unwrap();
+        // A raster that does not cover the second sub-crop.
+        let raster = ScanImage {
+            width: 100,
+            height: 100,
+            channels: 3,
+            samples: crate::scanner::Samples::Sixteen(vec![0; 100 * 100 * 3]),
+            dpi: 254.0,
+            area: Some(Area {
+                x: 2.0,
+                y: 10.0,
+                width: 10.0,
+                height: 10.0,
+            }),
+            source: None,
+        };
+        ws.job = Some(JobStatus::new(
+            Action::Scan,
+            None,
+            StatusPhase::ProcessingCrops,
+        ));
+        ws.start_extraction(Arc::new(raster), crops);
+        pump(&mut ws, |ws| !ws.is_busy());
+        assert!(ws.session.is_empty(), "no partial append");
+        let notice = ws.notice.clone().unwrap();
+        assert_eq!(notice.level, NoticeLevel::Error);
+        assert!(
+            notice.text.contains("sub-crop 1") || notice.text.contains("sub-crop 2"),
+            "{}",
+            notice.text
+        );
     }
 }

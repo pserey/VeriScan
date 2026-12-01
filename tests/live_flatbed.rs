@@ -173,7 +173,7 @@ fn live_flatbed_preview_crop_scan_export() {
 
     // Drag the bottom-right handle so the crop is 100 × 100 mm at the top left.
     let view = run.h.state().canvas_viewport().expect("canvas");
-    let crop = run.ws().crop.expect("crop");
+    let crop = run.ws().crop_area().expect("crop");
     let (x, y) = Handle::SE.position(crop);
     let from = view.to_screen(x, y);
     let to = view.to_screen(crop.x + 100.0, crop.y + 100.0);
@@ -185,7 +185,7 @@ fn live_flatbed_preview_crop_scan_export() {
     }
     run.h.drop_at(to);
     run.h.step();
-    let crop = run.ws().crop.unwrap();
+    let crop = run.ws().crop_area().unwrap();
     eprintln!("crop: {crop:?}");
     assert!((crop.width - 100.0).abs() < 1.5 && (crop.height - 100.0).abs() < 1.5);
     run.shot("03-cropped");
