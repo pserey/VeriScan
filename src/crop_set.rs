@@ -150,6 +150,18 @@ impl CropSet {
         self.subs.iter().position(|s| s.id == id).map(|i| i + 1)
     }
 
+    /// Moves between the main crop and its sub-crops in creation order.
+    pub fn select_neighbour(&mut self, offset: isize) {
+        let index = match self.selected {
+            Selected::Main => 0,
+            Selected::Sub(id) => self.number(id).unwrap_or(0),
+        };
+        let next = index.saturating_add_signed(offset).min(self.subs.len());
+        self.selected = next
+            .checked_sub(1)
+            .map_or(Selected::Main, |index| Selected::Sub(self.subs[index].id));
+    }
+
     pub fn sub_is_inside(&self, sub: &SubCrop) -> bool {
         let a = sub.area;
         a.x >= -EPS

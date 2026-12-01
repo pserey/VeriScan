@@ -11,8 +11,8 @@ use egui_kittest::kittest::Queryable;
 use veriscan::crop::Handle;
 use veriscan::crop_set::Selected;
 use veriscan::prefs::Prefs;
-use veriscan::scanner::Scanner;
 use veriscan::scanner::sim::{SimBackend, SimControl, SimDevice};
+use veriscan::scanner::{Area, Scanner};
 use veriscan::ui::app::VeriScanApp;
 use veriscan::ui::theme;
 use veriscan::workspace::{Action, CropTool, View, Workspace};
@@ -318,6 +318,131 @@ fn input_named<'a>(h: &'a Harness<'_, VeriScanApp>, label: &'a str) -> egui_kitt
             .label(label)
             .role(egui::accesskit::Role::TextInput),
     )
+}
+
+fn tab_to(h: &mut Harness<'_, VeriScanApp>, label: &str) {
+    for _ in 0..48 {
+        if h.query_all_by_label(label).any(|node| node.is_focused()) {
+            return;
+        }
+        h.key_press(Key::Tab);
+        h.step();
+    }
+    panic!("Tab did not reach `{label}`");
+}
+
+fn press(h: &mut Harness<'_, VeriScanApp>, key: Key) {
+    h.key_press(key);
+    h.step();
+}
+
+fn type_width(h: &mut Harness<'_, VeriScanApp>, value: &str) {
+    tab_to(h, "Width");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.step();
+    h.input_mut().events.push(egui::Event::Text(value.into()));
+    h.step();
+    press(h, Key::Enter);
+}
+
+#[test]
+fn flatbed_preview_crop_scan_and_export_using_the_keyboard() {
+    let (mut h, _) = harness(REFERENCE, 1.0);
+    let base = std::env::temp_dir().join(format!("veriscan-ui-keyboard-{}", std::process::id()));
+    h.state_mut().workspace_mut().set_base_folder(base.clone());
+    wait(&mut h, |ws| !ws.discovering);
+    tab_to(&mut h, "Open Simulated flatbed");
+    press(&mut h, Key::Enter);
+    wait(&mut h, |ws| ws.device.is_some());
+    tab_to(&mut h, "Preview");
+    press(&mut h, Key::Enter);
+    wait(&mut h, |ws| ws.preview.is_some() && !ws.is_busy());
+    tab_to(&mut h, "Crop");
+    press(&mut h, Key::Enter);
+    type_width(&mut h, "90");
+    assert_eq!(h.state().workspace().crop_area().unwrap().width, 90.0);
+    tab_to(&mut h, "Scan");
+    press(&mut h, Key::Enter);
+    wait(&mut h, |ws| !ws.session.is_empty() && !ws.is_busy());
+    tab_to(&mut h, "Export");
+    press(&mut h, Key::Enter);
+    wait(&mut h, |ws| !ws.is_busy());
+    let capture = h.state().workspace().selected_capture().unwrap();
+    assert!(capture.saved_to.as_ref().is_some_and(|path| path.is_file()));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn sub_crops_can_be_selected_edited_and_removed_with_the_keyboard() {
+    let (mut h, _) = harness(REFERENCE, 1.0);
+    wait(&mut h, |ws| !ws.discovering);
+    h.get_by_label("Open Simulated flatbed").click();
+    wait(&mut h, |ws| ws.device.is_some());
+    h.state_mut()
+        .workspace_mut()
+        .set_source("Transparency Adapter");
+    wait(&mut h, |ws| ws.sub_crops_enabled());
+    click_footer(&h, "Preview");
+    wait(&mut h, |ws| ws.preview.is_some() && !ws.is_busy());
+
+    let ws = h.state_mut().workspace_mut();
+    for y in [10.0, 40.0] {
+        ws.add_sub_crop(Area {
+            x: 4.0,
+            y,
+            width: 20.0,
+            height: 24.0,
+        });
+    }
+    let [first, second] = ws.crop.as_ref().unwrap().subs[..] else {
+        panic!("expected two sub-crops");
+    };
+    ws.select_crop(Selected::Main);
+
+    tab_to(&mut h, "Crop");
+    h.key_press(Key::Enter);
+    h.step();
+    tab_to(&mut h, "Preview canvas");
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowRight);
+    h.step();
+    assert_eq!(
+        h.state().workspace().crop.as_ref().unwrap().selected,
+        Selected::Sub(first.id)
+    );
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowRight);
+    h.step();
+    assert_eq!(
+        h.state().workspace().crop.as_ref().unwrap().selected,
+        Selected::Sub(second.id)
+    );
+    h.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+    h.step();
+    h.key_press(Key::ArrowDown);
+    h.step();
+    let crops = h.state().workspace().crop.as_ref().unwrap();
+    assert_eq!(crops.selected, Selected::Sub(first.id));
+    assert!((crops.sub(first.id).unwrap().area.y - 10.1).abs() < 1e-6);
+
+    type_width(&mut h, "18.5");
+    assert_eq!(
+        h.state()
+            .workspace()
+            .crop
+            .as_ref()
+            .unwrap()
+            .sub(first.id)
+            .unwrap()
+            .area
+            .width,
+        18.5
+    );
+
+    tab_to(&mut h, "Preview canvas");
+    h.key_press(Key::Delete);
+    h.step();
+    let crops = h.state().workspace().crop.as_ref().unwrap();
+    assert_eq!(crops.selected, Selected::Main);
+    assert_eq!(crops.subs, [second]);
 }
 
 /// Replaces the text of a field and commits it with Enter.

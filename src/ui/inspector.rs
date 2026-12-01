@@ -360,6 +360,12 @@ fn crop_pane(ui: &mut Ui, ws: &mut Workspace) {
             ui,
             "Drag on the preview to move or resize the selected crop. With the canvas focused, arrow keys move it 0.1 mm, or 1 mm with Shift.",
         );
+        if ws.sub_crops_enabled() {
+            hint(
+                ui,
+                "With the canvas focused, Alt+Left and Alt+Right select crops. Delete removes the selected sub-crop.",
+            );
+        }
     });
 }
 

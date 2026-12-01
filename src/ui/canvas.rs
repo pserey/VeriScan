@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, EventFilter, Key, Layout, Modifiers, Rect,
-    RichText, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    RichText, Role, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    WidgetInfo,
 };
 
 use super::components::{ButtonState, action_button, focus_ring, hint};
@@ -177,6 +178,11 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
     };
     let id = ui.scope_id().with("canvas");
     let response = ui.interact(rect, id, Sense::click_and_drag());
+    let label = match ws.view {
+        View::Preview => "Preview canvas",
+        View::Captured => "Captured image canvas",
+    };
+    response.widget_info(|| WidgetInfo::labeled(Role::Image, true, label));
     let fit = Viewport::fit_zoom(rect, bounds);
     let mut view = Viewport {
         canvas: rect,
@@ -433,8 +439,6 @@ fn crop_interaction(
     let editable = ws.preview.is_some();
     let sub_crops = ws.sub_crops_enabled();
 
-    // Keyboard: arrows nudge the selected crop while the canvas has focus;
-    // Delete removes a selected sub-crop.
     if response.clicked() || response.drag_started() {
         response.request_focus();
     }
@@ -450,6 +454,17 @@ fn crop_interaction(
             )
         });
         if editable {
+            if sub_crops && let Some(crops) = &mut ws.crop {
+                let (previous, next) = ui.input_mut(|i| {
+                    (
+                        i.consume_key(Modifiers::ALT, Key::ArrowLeft),
+                        i.consume_key(Modifiers::ALT, Key::ArrowRight),
+                    )
+                });
+                if previous || next {
+                    crops.select_neighbour(if previous { -1 } else { 1 });
+                }
+            }
             for (key, dx, dy) in [
                 (Key::ArrowLeft, -1, 0),
                 (Key::ArrowRight, 1, 0),
