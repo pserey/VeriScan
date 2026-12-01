@@ -6,22 +6,37 @@ arch=('x86_64')
 url='https://github.com/pserey/VeriScan'
 license=('MIT')
 depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxcursor' 'libxi' 'libxkbcommon'
-         'libxkbcommon-x11' 'libxrandr' 'mesa' 'sane' 'vulkan-icd-loader' 'wayland')
-makedepends=('cargo')
+         'libxkbcommon-x11' 'libxrandr' 'mesa' 'sane' 'ttf-dejavu' 'vulkan-icd-loader' 'wayland')
+makedepends=('cargo' 'cargo-about' 'clang' 'python')
 options=('!debug')
 
 # Use a local Git archive of the revision being packaged.
-source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP')
+source=("$pkgname-$pkgver.tar.gz"
+        'egui-MIT.txt::https://raw.githubusercontent.com/emilk/egui/0.37.0/LICENSE-MIT'
+        'accesskit-MIT.txt::https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-MIT'
+        'accesskit-Apache-2.0.txt::https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-APACHE'
+        'profiling-MIT.txt::https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT'
+        'rspirv-Apache-2.0.txt::https://raw.githubusercontent.com/gfx-rs/rspirv/8afc3d0ac8e158128cd1410bb2e4b4c26ab11bb4/LICENSE')
+sha256sums=('SKIP'
+            '95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c'
+            '23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3'
+            '62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a'
+            'c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333'
+            'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30')
 
 prepare() {
     cd "$srcdir/$pkgname-$pkgver"
-    cargo fetch --locked --target host-tuple
+    # cargo-about asks Cargo for metadata for the complete lockfile.
+    cargo fetch --locked
 }
 
 build() {
     cd "$srcdir/$pkgname-$pkgver"
     cargo build --frozen --release --bins
+    cargo about generate --frozen --fail --config packaging/arch/about.toml \
+        --output-file "$srcdir/THIRD-PARTY.txt" packaging/arch/notices.hbs
+    cargo metadata --frozen --format-version 1 --filter-platform x86_64-unknown-linux-gnu \
+        > "$srcdir/cargo-metadata.json"
 }
 
 check() {
@@ -31,8 +46,11 @@ check() {
 
 package() {
     cd "$srcdir/$pkgname-$pkgver"
+    local licenses="$pkgdir/usr/share/licenses/$pkgname"
     install -Dm755 -t "$pkgdir/usr/bin" target/release/veriscan target/release/veriscan-probe
-    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 -t "$licenses" LICENSE "$srcdir/THIRD-PARTY.txt"
+    install -Dm644 -t "$licenses/third-party" "$srcdir"/{egui-MIT,accesskit-MIT,accesskit-Apache-2.0,profiling-MIT,rspirv-Apache-2.0}.txt
+    python packaging/arch/install-notices.py "$srcdir/cargo-metadata.json" "$licenses/third-party"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
     install -Dm644 packaging/veriscan.desktop "$pkgdir/usr/share/applications/veriscan.desktop"
     install -Dm644 packaging/veriscan.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/veriscan.png"
