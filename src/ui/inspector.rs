@@ -113,6 +113,26 @@ fn resolution_choices(resolutions: &Resolutions) -> Vec<f64> {
     }
 }
 
+fn input_dropdown(
+    ui: &mut Ui,
+    id: &str,
+    selected: impl AsRef<str>,
+    choices: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let width = ui.available_width().min(180.0);
+    ui.scope(|ui| {
+        // egui treats the combo width as a minimum. Limit the available space too.
+        ui.set_max_width(width);
+        ComboBox::from_id_salt(id)
+            .width(width)
+            .truncate()
+            .selected_text(selected.as_ref())
+            .show_ui(ui, choices)
+            .response
+    })
+    .inner
+}
+
 fn input_pane(ui: &mut Ui, ws: &mut Workspace) {
     let Some(device) = ws.device.clone() else {
         hint(ui, "Open a scanner to choose its settings.");
@@ -127,16 +147,14 @@ fn input_pane(ui: &mut Ui, ws: &mut Workspace) {
             option_row(ui, "Source", |ui| {
                 if caps.sources.len() > 1 {
                     let current = settings.source.clone().unwrap_or_default();
-                    ComboBox::from_id_salt("input.source")
-                        .selected_text(&current)
-                        .show_ui(ui, |ui| {
-                            for source in &caps.sources {
-                                if ui.selectable_label(*source == current, source).clicked() {
-                                    ws.set_source(source);
-                                }
+                    input_dropdown(ui, "input.source", &current, |ui| {
+                        for source in &caps.sources {
+                            if ui.selectable_label(*source == current, source).clicked() {
+                                ws.set_source(source);
                             }
-                        })
-                        .response
+                        }
+                    })
+                    .on_hover_text(current)
                 } else {
                     let effective = settings
                         .source
@@ -148,16 +166,13 @@ fn input_pane(ui: &mut Ui, ws: &mut Workspace) {
             });
             option_row(ui, "Mode", |ui| {
                 let current = settings.mode.clone().unwrap_or_default();
-                ComboBox::from_id_salt("input.mode")
-                    .selected_text(&current)
-                    .show_ui(ui, |ui| {
-                        for mode in caps.modes.iter().filter(|m| *m != "Lineart") {
-                            if ui.selectable_label(*mode == current, mode).clicked() {
-                                ws.set_mode(mode);
-                            }
+                input_dropdown(ui, "input.mode", &current, |ui| {
+                    for mode in caps.modes.iter().filter(|m| *m != "Lineart") {
+                        if ui.selectable_label(*mode == current, mode).clicked() {
+                            ws.set_mode(mode);
                         }
-                    })
-                    .response
+                    }
+                })
             });
         });
     });
@@ -174,34 +189,33 @@ fn input_pane(ui: &mut Ui, ws: &mut Workspace) {
                 PreviewDpi::Auto => format!("Auto ({})", dpi_label(auto)),
                 PreviewDpi::Dpi(dpi) => dpi_label(dpi),
             };
-            ComboBox::from_id_salt("input.preview-dpi")
-                .selected_text(text)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(
-                            ws.preview_dpi == PreviewDpi::Auto,
-                            format!("Auto ({})", dpi_label(auto)),
-                        )
-                        .clicked()
-                    {
-                        ws.preview_dpi = PreviewDpi::Auto;
+            input_dropdown(ui, "input.preview-dpi", text, |ui| {
+                if ui
+                    .selectable_label(
+                        ws.preview_dpi == PreviewDpi::Auto,
+                        format!("Auto ({})", dpi_label(auto)),
+                    )
+                    .clicked()
+                {
+                    ws.preview_dpi = PreviewDpi::Auto;
+                }
+                for dpi in &choices {
+                    let selected = ws.preview_dpi == PreviewDpi::Dpi(*dpi);
+                    if ui.selectable_label(selected, dpi_label(*dpi)).clicked() {
+                        ws.preview_dpi = PreviewDpi::Dpi(*dpi);
                     }
-                    for dpi in &choices {
-                        let selected = ws.preview_dpi == PreviewDpi::Dpi(*dpi);
-                        if ui.selectable_label(selected, dpi_label(*dpi)).clicked() {
-                            ws.preview_dpi = PreviewDpi::Dpi(*dpi);
-                        }
-                    }
-                })
-                .response
+                }
+            })
         });
         ui.add_enabled_ui(enabled, |ui| {
             option_row(ui, "Capture", |ui| match resolutions {
                 Resolutions::List(values) => {
                     let current = settings.resolution;
-                    ComboBox::from_id_salt("input.capture-dpi")
-                        .selected_text(current.map_or("—".into(), dpi_label))
-                        .show_ui(ui, |ui| {
+                    input_dropdown(
+                        ui,
+                        "input.capture-dpi",
+                        current.map_or("—".into(), dpi_label),
+                        |ui| {
                             for dpi in values {
                                 if ui
                                     .selectable_label(current == Some(*dpi), dpi_label(*dpi))
@@ -210,8 +224,8 @@ fn input_pane(ui: &mut Ui, ws: &mut Workspace) {
                                     ws.set_resolution(*dpi);
                                 }
                             }
-                        })
-                        .response
+                        },
+                    )
                 }
                 Resolutions::Range { min, max, step } => {
                     let mut value = settings.resolution.unwrap_or(*min);
@@ -231,9 +245,11 @@ fn input_pane(ui: &mut Ui, ws: &mut Workspace) {
             option_row(ui, "Bit depth", |ui| {
                 let current = settings.depth;
                 let mode = settings.mode.as_deref();
-                ComboBox::from_id_salt("input.depth")
-                    .selected_text(current.map_or("—".into(), |d| depth_label(mode, d)))
-                    .show_ui(ui, |ui| {
+                input_dropdown(
+                    ui,
+                    "input.depth",
+                    current.map_or("—".into(), |d| depth_label(mode, d)),
+                    |ui| {
                         for depth in caps.depths.iter().filter(|d| matches!(d, 8 | 16)) {
                             if ui
                                 .selectable_label(
@@ -245,8 +261,8 @@ fn input_pane(ui: &mut Ui, ws: &mut Workspace) {
                                 ws.set_depth(*depth);
                             }
                         }
-                    })
-                    .response
+                    },
+                )
             });
         });
         if !enabled && ws.is_busy() {

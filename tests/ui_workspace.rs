@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Key, Modifiers, Vec2};
+use eframe::egui::{self, Key, Modifiers, Role, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use veriscan::crop::Handle;
@@ -199,6 +199,36 @@ fn workspace_ui_with_enlarged_text_and_narrow_window() {
                 h.query_all_by_label(label).next().is_some(),
                 "{name}: `{label}` missing"
             );
+        }
+        shot(&mut h, name);
+    }
+}
+
+#[test]
+fn input_dropdowns_stay_aligned_when_switching_to_transparency() {
+    for (name, size, zoom) in [
+        ("film-selectors", REFERENCE, 1.0),
+        ("film-selectors-scaled", REFERENCE, 1.5),
+        ("film-selectors-narrow", Vec2::new(620.0, 720.0), 1.0),
+    ] {
+        let (mut h, _) = harness(size, zoom);
+        wait(&mut h, |ws| !ws.discovering);
+        h.get_by_label("Open Simulated flatbed").click();
+        wait(&mut h, |ws| ws.device.is_some());
+
+        let source = h.get_by_role_and_label(Role::ComboBox, "Source");
+        let flatbed = source.rect();
+        source.click_accesskit();
+        h.run();
+        h.get_by_label("Transparency Adapter").click();
+        wait(&mut h, |ws| ws.sub_crops_enabled());
+
+        let film = h.get_by_value("Transparency Adapter").rect();
+        assert_eq!(flatbed.size(), film.size());
+        for label in ["Mode", "Preview", "Capture", "Bit depth"] {
+            let control = h.get_by_role_and_label(Role::ComboBox, label).rect();
+            assert_eq!(film.left(), control.left(), "{label} left edge");
+            assert_eq!(film.right(), control.right(), "{label} right edge");
         }
         shot(&mut h, name);
     }
