@@ -1842,4 +1842,21 @@ mod tests {
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn session_survives_a_device_disconnect() {
+        let dir = scratch("disconnect");
+        let (mut ws, _) = with_captures(2);
+        ws.base_folder = dir.clone();
+        ws.apply(Event::Closed);
+        assert!(ws.device.is_none());
+        assert_eq!(ws.session.len(), 2);
+        ws.select_neighbour(-1);
+        ws.commit_adjust(Setting::Gamma, 1.4).unwrap();
+        ws.export.scope = Scope::All;
+        assert!(ws.request_export());
+        pump(&mut ws, |ws| !ws.is_busy());
+        assert_eq!(ws.unexported_count(), 0, "{:?}", ws.notice);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
