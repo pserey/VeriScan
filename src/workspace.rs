@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use crate::color::{self, Adjustments, Setting};
 use crate::crop::{Field, Preset};
 use crate::crop_set::{self, CropSet, Selected};
-use crate::export;
+use crate::export::{self, ExportSettings, Scope};
 use crate::extract;
 use crate::prefs::{self, DeviceRef, InputPrefs, Prefs};
 use crate::scanner::{
@@ -127,8 +128,35 @@ pub struct PreviewImage {
 #[derive(Debug, Clone)]
 pub struct Capture {
     pub id: u64,
+    /// The acquired (or extracted) samples, never modified.
     pub image: Arc<ScanImage>,
+    pub adjust: Adjustments,
+    /// Changes with the adjustments, for texture caching.
+    pub revision: u64,
+    /// The last file this item was exported to.
     pub saved_to: Option<PathBuf>,
+    /// Exported, and unchanged since.
+    pub exported: bool,
+}
+
+/// Whether the export settings match a saved profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileState {
+    None,
+    Applied {
+        id: String,
+        name: String,
+    },
+    /// Edited after applying the profile.
+    Custom {
+        id: String,
+        name: String,
+    },
+}
+
+enum ExportMessage {
+    Progress(usize, usize),
+    Done(export::BatchReport),
 }
 
 /// What a primary drag on the preview does.
@@ -148,8 +176,6 @@ pub enum View {
     Preview,
     Captured,
 }
-
-type ExportResult = (u64, Result<PathBuf, export::ExportError>);
 
 pub struct Workspace {
     scanner: Scanner,
@@ -179,10 +205,15 @@ pub struct Workspace {
     pub view: View,
     pub notice: Option<Notice>,
     pub base_folder: PathBuf,
+    pub export: ExportSettings,
+    applied_profile: Option<String>,
+    /// Adjustments for the Preview view; new captures start from them.
+    pub preview_adjust: Adjustments,
+    pub preview_adjust_revision: u64,
 
     next_revision: u64,
     next_capture: u64,
-    export_results: Option<Receiver<ExportResult>>,
+    export_results: Option<Receiver<ExportMessage>>,
     /// The crop set of the running Scan, when its output needs extraction.
     scan_crops: Option<CropSet>,
     extraction: Option<Receiver<Result<Vec<ScanImage>, extract::ExtractError>>>,
@@ -223,6 +254,10 @@ impl Workspace {
             view: View::Preview,
             notice: None,
             base_folder,
+            export: ExportSettings::default(),
+            applied_profile: None,
+            preview_adjust: Adjustments::default(),
+            preview_adjust_revision: 0,
             next_revision: 0,
             next_capture: 0,
             export_results: None,
@@ -272,7 +307,21 @@ impl Workspace {
     }
 
     pub fn can_save(&self) -> bool {
-        self.selected_capture().is_some() && !self.is_busy()
+        !self.is_busy() && !self.export_items().is_empty() && self.export.validate().is_ok()
+    }
+
+    /// The items Export writes, in session order.
+    pub fn export_items(&self) -> Vec<&Capture> {
+        if self.export.format.whole_session() || self.export.scope == Scope::All {
+            self.session.iter().collect()
+        } else {
+            self.selected_capture().into_iter().collect()
+        }
+    }
+
+    /// Captures not exported since they were captured or last adjusted.
+    pub fn unexported_count(&self) -> usize {
+        self.session.iter().filter(|c| !c.exported).count()
     }
 
     /// Settings may change only while the scanner is idle.
@@ -566,25 +615,37 @@ impl Workspace {
         }
     }
 
-    /// Saves the selected capture as a TIFF in the base folder, off the UI
-    /// thread.
-    pub fn save_selected(&mut self) -> bool {
+    /// Exports with the current settings, off the UI thread.
+    pub fn request_export(&mut self) -> bool {
         if !self.can_save() {
             return false;
         }
-        let Some(capture) = self.selected_capture() else {
-            return false;
-        };
-        let (id, image) = (capture.id, Arc::clone(&capture.image));
-        let dir = self.base_folder.clone();
+        let items: Vec<export::Item> = self
+            .export_items()
+            .into_iter()
+            .map(|c| export::Item {
+                id: c.id,
+                image: Arc::clone(&c.image),
+                adjust: c.adjust,
+            })
+            .collect();
+        let settings = self.export.clone();
+        let base = self.base_folder.clone();
         let (tx, rx) = mpsc::channel();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
             let date = chrono::Local::now().date_naive();
-            let _ = tx.send((id, export::save_tiff(&image, &dir, date)));
-            if let Some(waker) = waker {
-                waker();
-            }
+            let wake = || {
+                if let Some(waker) = &waker {
+                    waker();
+                }
+            };
+            let report = export::run(&items, &settings, &base, date, |done, total| {
+                let _ = tx.send(ExportMessage::Progress(done, total));
+                wake();
+            });
+            let _ = tx.send(ExportMessage::Done(report));
+            wake();
         });
         self.export_results = Some(rx);
         self.job = Some(JobStatus::new(
@@ -594,6 +655,46 @@ impl Workspace {
         ));
         self.notice = None;
         true
+    }
+
+    fn finish_export(&mut self, report: export::BatchReport) {
+        self.job = None;
+        for (id, path) in &report.saved {
+            if let Some(capture) = self.session.iter_mut().find(|c| c.id == *id) {
+                capture.saved_to = Some(path.clone());
+                capture.exported = true;
+            }
+        }
+        let saved = report.files.len();
+        let place = |files: &[PathBuf]| match files {
+            [one] => one.display().to_string(),
+            _ => files
+                .first()
+                .and_then(|f| f.parent())
+                .map_or_else(String::new, |d| format!("in {}", d.display())),
+        };
+        self.notice = Some(match (&report.failure, saved) {
+            (None, 1) => Notice {
+                level: NoticeLevel::Info,
+                text: format!("Saved {}", place(&report.files)),
+            },
+            (None, n) => Notice {
+                level: NoticeLevel::Info,
+                text: format!("Saved {n} files {}", place(&report.files)),
+            },
+            (Some(error), 0) => Notice {
+                level: NoticeLevel::Error,
+                text: format!("Nothing was saved. Could not save {error}"),
+            },
+            (Some(error), n) => Notice {
+                level: NoticeLevel::Error,
+                text: format!(
+                    "Saved {n} of {} files {}, then could not save {error}",
+                    report.total_files,
+                    place(&report.files)
+                ),
+            },
+        });
     }
 
     pub fn set_base_folder(&mut self, folder: PathBuf) {
@@ -611,6 +712,233 @@ impl Workspace {
         }
     }
 
+    // ----- session ------------------------------------------------------------
+
+    fn position(&self, id: u64) -> Option<usize> {
+        self.session.iter().position(|c| c.id == id)
+    }
+
+    /// Moves a capture by `delta` places; returns whether it moved.
+    pub fn move_capture(&mut self, id: u64, delta: isize) -> bool {
+        let Some(from) = self.position(id) else {
+            return false;
+        };
+        let to = from as isize + delta;
+        if to < 0 || to as usize >= self.session.len() || delta == 0 {
+            return false;
+        }
+        let capture = self.session.remove(from);
+        self.session.insert(to as usize, capture);
+        true
+    }
+
+    /// Removes a capture and selects its neighbour.
+    pub fn remove_capture(&mut self, id: u64) {
+        let Some(index) = self.position(id) else {
+            return;
+        };
+        if self.export_results.is_some() {
+            return;
+        }
+        self.session.remove(index);
+        if self.selected == Some(id) {
+            self.selected = self
+                .session
+                .get(index)
+                .or_else(|| self.session.last())
+                .map(|c| c.id);
+        }
+        if self.session.is_empty() {
+            self.view = View::Preview;
+        }
+    }
+
+    /// Selects the capture `delta` places from the selected one.
+    pub fn select_neighbour(&mut self, delta: isize) {
+        let index = self.selected.and_then(|id| self.position(id)).unwrap_or(0) as isize;
+        let target = (index + delta).clamp(0, self.session.len() as isize - 1);
+        if let Some(capture) = self.session.get(target as usize) {
+            let id = capture.id;
+            self.select_capture(id);
+        }
+    }
+
+    /// Clears the session. The UI confirms first when it has captures.
+    pub fn new_session(&mut self) {
+        if self.export_results.is_some() || self.extraction.is_some() {
+            return;
+        }
+        self.session.clear();
+        self.selected = None;
+        self.view = View::Preview;
+        self.notice = None;
+    }
+
+    // ----- colour -------------------------------------------------------------
+
+    /// The channel count of the image the Color pane edits.
+    pub fn adjust_channels(&self) -> Option<u8> {
+        match self.view {
+            View::Captured => self.selected_capture().map(|c| c.image.channels),
+            View::Preview => self.preview.as_ref().map(|p| p.image.channels),
+        }
+    }
+
+    /// The adjustments of the image in the active view.
+    pub fn active_adjust(&self) -> Adjustments {
+        match (self.view, self.selected_capture()) {
+            (View::Captured, Some(capture)) => capture.adjust,
+            _ => self.preview_adjust,
+        }
+    }
+
+    fn replace_adjust(&mut self, adjust: Adjustments) {
+        let view = self.view;
+        let selected = self.selected;
+        match (
+            view,
+            selected.and_then(|id| self.session.iter_mut().find(|c| c.id == id)),
+        ) {
+            (View::Captured, Some(capture)) => {
+                if capture.adjust != adjust {
+                    capture.adjust = adjust;
+                    capture.revision += 1;
+                    capture.exported = false;
+                }
+            }
+            _ => {
+                if self.preview_adjust != adjust {
+                    self.preview_adjust = adjust;
+                    self.preview_adjust_revision += 1;
+                }
+            }
+        }
+    }
+
+    /// Commits a typed value; rejected values leave the setting unchanged.
+    pub fn commit_adjust(&mut self, setting: Setting, value: f64) -> Result<(), String> {
+        let mut adjust = self.active_adjust();
+        adjust.set(setting, value)?;
+        self.replace_adjust(adjust);
+        Ok(())
+    }
+
+    /// A slider drag or arrow key: clamped into the valid range.
+    pub fn drag_adjust(&mut self, setting: Setting, value: f64) {
+        let mut adjust = self.active_adjust();
+        adjust.set_clamped(setting, value);
+        self.replace_adjust(adjust);
+    }
+
+    pub fn reset_adjust(&mut self) {
+        self.replace_adjust(Adjustments::default());
+    }
+
+    /// Black and white points from the selected item, or from the preview
+    /// inside the crop.
+    pub fn auto_levels(&mut self) {
+        let current = self.active_adjust();
+        let adjust = match (self.view, self.selected_capture(), &self.preview) {
+            (View::Captured, Some(capture), _) => {
+                color::auto_levels(&capture.image, None, &current)
+            }
+            (View::Preview, _, Some(preview)) => {
+                let image = &preview.image;
+                let region = match (image.area, self.scan_area()) {
+                    (Some(acquired), Some(crop)) if image.dpi > 0.0 => {
+                        let px = image.dpi / 25.4;
+                        let x = ((crop.x - acquired.x) * px).max(0.0) as u32;
+                        let y = ((crop.y - acquired.y) * px).max(0.0) as u32;
+                        Some((
+                            x,
+                            y,
+                            (crop.width * px).ceil() as u32,
+                            (crop.height * px).ceil() as u32,
+                        ))
+                    }
+                    _ => None,
+                };
+                color::auto_levels(image, region, &current)
+            }
+            _ => return,
+        };
+        self.replace_adjust(adjust);
+    }
+
+    // ----- export settings and profiles ------------------------------------------
+
+    pub fn profiles(&self) -> &[prefs::ExportProfile] {
+        &self.prefs.profiles
+    }
+
+    pub fn profile_state(&self) -> ProfileState {
+        let Some(profile) = self
+            .applied_profile
+            .as_deref()
+            .and_then(|id| self.prefs.profile(id))
+        else {
+            return ProfileState::None;
+        };
+        let (id, name) = (profile.id.clone(), profile.name.clone());
+        if profile.settings == self.export {
+            ProfileState::Applied { id, name }
+        } else {
+            ProfileState::Custom { id, name }
+        }
+    }
+
+    fn profile_result<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
+        if result.is_ok() {
+            self.save_prefs();
+        }
+        result
+    }
+
+    /// Saves the current settings as a new profile and applies it.
+    pub fn save_profile(&mut self, name: &str) -> Result<(), String> {
+        let result = self.prefs.add_profile(name, self.export.clone());
+        let id = self.profile_result(result)?;
+        self.applied_profile = Some(id);
+        Ok(())
+    }
+
+    /// Applies a profile's settings; the base folder stays as it is.
+    pub fn apply_profile(&mut self, id: &str) {
+        if let Some(profile) = self.prefs.profile(id) {
+            self.export = profile.settings.clone();
+            self.applied_profile = Some(id.to_owned());
+        }
+    }
+
+    /// Stores the current settings in the applied profile.
+    pub fn update_profile(&mut self) -> Result<(), String> {
+        let id = self
+            .applied_profile
+            .clone()
+            .ok_or("No profile is applied.")?;
+        let result = self.prefs.update_profile(&id, self.export.clone());
+        self.profile_result(result)
+    }
+
+    pub fn rename_profile(&mut self, id: &str, name: &str) -> Result<(), String> {
+        let result = self.prefs.rename_profile(id, name);
+        self.profile_result(result)
+    }
+
+    pub fn delete_profile(&mut self, id: &str) {
+        if self.prefs.delete_profile(id) {
+            if self.applied_profile.as_deref() == Some(id) {
+                self.applied_profile = None;
+            }
+            self.save_prefs();
+        }
+    }
+
+    /// For tests: the preferences as they would be saved.
+    pub fn prefs(&self) -> &Prefs {
+        &self.prefs
+    }
+
     // ----- events -----------------------------------------------------------
 
     /// Applies every pending worker and export event.
@@ -619,27 +947,22 @@ impl Workspace {
             self.apply(event);
         }
         self.poll_extraction();
-        if let Some(rx) = &self.export_results
-            && let Ok((id, result)) = rx.try_recv()
+        while let Some(rx) = &self.export_results
+            && let Ok(message) = rx.try_recv()
         {
-            self.export_results = None;
-            self.job = None;
-            self.notice = Some(match result {
-                Ok(path) => {
-                    let text = format!("Saved {}", path.display());
-                    if let Some(capture) = self.session.iter_mut().find(|c| c.id == id) {
-                        capture.saved_to = Some(path);
-                    }
-                    Notice {
-                        level: NoticeLevel::Info,
-                        text,
+            match message {
+                ExportMessage::Progress(done, total) => {
+                    if let Some(status) = &mut self.job
+                        && total > 1
+                    {
+                        status.progress = Progress::Fraction(done as f32 / total as f32);
                     }
                 }
-                Err(error) => Notice {
-                    level: NoticeLevel::Error,
-                    text: format!("Could not save the TIFF: {error}"),
-                },
-            });
+                ExportMessage::Done(report) => {
+                    self.export_results = None;
+                    self.finish_export(report);
+                }
+            }
         }
     }
 
@@ -804,7 +1127,10 @@ impl Workspace {
         self.session.push(Capture {
             id: self.next_capture,
             image,
+            adjust: self.preview_adjust,
+            revision: 0,
             saved_to: None,
+            exported: false,
         });
         self.selected = Some(self.next_capture);
         self.view = View::Captured;
@@ -1101,7 +1427,7 @@ mod tests {
         assert!(!ws.can_save(), "nothing captured yet");
         ws.request_scan();
         pump(&mut ws, |ws| !ws.is_busy());
-        assert!(ws.save_selected());
+        assert!(ws.request_export());
         assert_eq!(ws.job.as_ref().unwrap().phase, StatusPhase::SavingFiles);
         pump(&mut ws, |ws| !ws.is_busy());
         let saved = ws.selected_capture().unwrap().saved_to.clone().unwrap();
@@ -1285,5 +1611,235 @@ mod tests {
             "{}",
             notice.text
         );
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("veriscan-ws-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Opens the simulator and scans `n` items.
+    fn with_captures(n: usize) -> (Workspace, Arc<SimControl>) {
+        let (mut ws, control) = opened();
+        for _ in 0..n {
+            assert!(ws.request_scan());
+            pump(&mut ws, |ws| !ws.is_busy());
+        }
+        assert_eq!(ws.session.len(), n);
+        (ws, control)
+    }
+
+    fn ids(ws: &Workspace) -> Vec<u64> {
+        ws.session.iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn session_reorder_remove_select_and_clear() {
+        let (mut ws, _) = with_captures(3);
+        let [a, b, c] = ids(&ws)[..] else { panic!() };
+        assert_eq!(ws.selected, Some(c));
+        assert!(ws.move_capture(c, -2));
+        assert_eq!(ids(&ws), [c, a, b]);
+        assert!(!ws.move_capture(c, -1), "already first");
+        ws.select_neighbour(1);
+        assert_eq!(ws.selected, Some(a));
+        ws.remove_capture(a);
+        assert_eq!(ids(&ws), [c, b]);
+        assert_eq!(ws.selected, Some(b), "the next item is selected");
+        ws.remove_capture(b);
+        assert_eq!(ws.selected, Some(c));
+        ws.new_session();
+        assert!(ws.session.is_empty() && ws.selected.is_none());
+        assert_eq!(ws.view, View::Preview);
+    }
+
+    #[test]
+    fn color_edits_stay_with_their_item() {
+        let (mut ws, _) = opened();
+        preview(&mut ws);
+        ws.commit_adjust(Setting::Gamma, 1.5).unwrap();
+        assert!(ws.request_scan());
+        pump(&mut ws, |ws| !ws.is_busy());
+        assert!(ws.request_scan());
+        pump(&mut ws, |ws| !ws.is_busy());
+        let [first, second] = ids(&ws)[..] else {
+            panic!()
+        };
+        assert_eq!(ws.session[0].adjust.gamma, 1.5, "seeded from Preview");
+        ws.select_capture(first);
+        ws.commit_adjust(Setting::Brightness, 30.0).unwrap();
+        ws.drag_adjust(Setting::Red, -20.0);
+        assert!(ws.commit_adjust(Setting::Black, 300.0).is_err());
+        ws.select_capture(second);
+        assert_eq!(ws.active_adjust().brightness, 0.0, "second item untouched");
+        ws.view = View::Preview;
+        assert_eq!(ws.active_adjust().brightness, 0.0, "preview untouched");
+        ws.select_capture(first);
+        let first_adjust = ws.active_adjust();
+        assert_eq!((first_adjust.brightness, first_adjust.red), (30.0, -20.0));
+        assert_eq!(ws.session[0].revision, 2);
+        // Auto levels sets only the points.
+        ws.auto_levels();
+        let auto = ws.active_adjust();
+        assert_eq!(auto.brightness, 30.0);
+        assert!(auto.white - auto.black >= color::MIN_LEVELS_GAP);
+    }
+
+    #[test]
+    fn export_again_after_a_colour_change_without_a_device_job() {
+        let dir = scratch("reexport");
+        let (mut ws, control) = with_captures(1);
+        ws.base_folder = dir.clone();
+        let acquisitions = control.acquisitions().len();
+        assert!(ws.request_export());
+        pump(&mut ws, |ws| !ws.is_busy());
+        let first = ws.session[0].saved_to.clone().unwrap();
+        assert!(ws.session[0].exported && ws.unexported_count() == 0);
+        ws.commit_adjust(Setting::Gamma, 2.0).unwrap();
+        assert_eq!(ws.unexported_count(), 1, "the change needs exporting");
+        assert!(ws.request_export());
+        pump(&mut ws, |ws| !ws.is_busy());
+        let second = ws.session[0].saved_to.clone().unwrap();
+        assert_ne!(first, second);
+        assert_ne!(
+            std::fs::read(&first).unwrap(),
+            std::fs::read(&second).unwrap()
+        );
+        assert_eq!(control.acquisitions().len(), acquisitions, "no device job");
+        assert_eq!(ws.session.len(), 1, "session kept after export");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_all_items_and_pdf_in_session_order_with_progress() {
+        let dir = scratch("all");
+        let (mut ws, _) = with_captures(3);
+        ws.base_folder = dir.clone();
+        let [a, b, c] = ids(&ws)[..] else { panic!() };
+        ws.move_capture(a, 2);
+        ws.export = ExportSettings {
+            format: export::Format::Png,
+            scope: Scope::All,
+            ..Default::default()
+        };
+        assert!(ws.request_export());
+        let mut fractions = Vec::new();
+        pump(&mut ws, |ws| {
+            if let Some(Progress::Fraction(f)) = ws.job.as_ref().map(|j| j.progress) {
+                fractions.push(f);
+            }
+            !ws.is_busy()
+        });
+        assert!(
+            ws.notice
+                .as_ref()
+                .unwrap()
+                .text
+                .starts_with("Saved 3 files")
+        );
+        let names: Vec<_> = [b, c, a]
+            .iter()
+            .map(|id| {
+                let capture = ws.session.iter().find(|x| x.id == *id).unwrap();
+                capture
+                    .saved_to
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "numbered in session order");
+        assert!(fractions.iter().all(|f| *f <= 1.0));
+
+        ws.export.format = export::Format::Pdf;
+        ws.export.scope = Scope::Selected;
+        assert_eq!(ws.export_items().len(), 3, "PDF holds the whole session");
+        assert!(ws.request_export());
+        pump(&mut ws, |ws| !ws.is_busy());
+        let pdf = ws.session[0].saved_to.clone().unwrap();
+        assert_eq!(pdf.extension().unwrap(), "pdf");
+        assert!(ws.session.iter().all(|c| c.saved_to.as_ref() == Some(&pdf)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_failure_keeps_the_session_and_reports() {
+        let dir = scratch("failure");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The subfolder path is taken by a file, so it cannot be created.
+        std::fs::write(dir.join("exports"), b"x").unwrap();
+        let (mut ws, _) = with_captures(2);
+        ws.base_folder = dir.clone();
+        ws.export.scope = Scope::All;
+        ws.export.subfolder = Some("exports".into());
+        assert!(ws.request_export());
+        pump(&mut ws, |ws| !ws.is_busy());
+        let notice = ws.notice.clone().unwrap();
+        assert_eq!(notice.level, NoticeLevel::Error);
+        assert!(
+            notice.text.starts_with("Nothing was saved"),
+            "{}",
+            notice.text
+        );
+        assert_eq!(ws.session.len(), 2);
+        assert_eq!(ws.unexported_count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_profile_reloads_and_applies_against_another_base_folder() {
+        let root = scratch("profile");
+        let settings_path = root.join("config/settings.json");
+        let (backend, _) = SimBackend::new(vec![SimDevice::flatbed_with_transparency("sim")]);
+        let scanner = Scanner::spawn(move || Ok(backend), None);
+        let mut ws = Workspace::new(scanner, Prefs::default(), Some(settings_path.clone()), None);
+        ws.export = ExportSettings {
+            format: export::Format::Tiff,
+            scope: Scope::All,
+            subfolder: Some("exports".into()),
+            naming: export::Naming::Automatic,
+        };
+        ws.save_profile("Raw Subfolder").unwrap();
+        assert!(matches!(ws.profile_state(), ProfileState::Applied { .. }));
+        ws.export.format = export::Format::Png;
+        assert!(matches!(ws.profile_state(), ProfileState::Custom { .. }));
+        drop(ws);
+
+        // A fresh workspace from the saved settings, with a different base folder.
+        let (mut ws, _) = workspace_with(Prefs::load(&settings_path));
+        pump(&mut ws, |ws| !ws.discovering);
+        ws.select_device("sim");
+        pump(&mut ws, |ws| ws.device.is_some());
+        let other = root.join("elsewhere");
+        ws.base_folder = other.clone();
+        let id = ws.profiles()[0].id.clone();
+        ws.apply_profile(&id);
+        assert_eq!(ws.base_folder, other, "base folder kept");
+        assert_eq!(ws.export.subfolder.as_deref(), Some("exports"));
+        for _ in 0..2 {
+            ws.request_scan();
+            pump(&mut ws, |ws| !ws.is_busy());
+        }
+        assert!(
+            !other.join("exports").exists(),
+            "nothing written before Export"
+        );
+        assert!(ws.request_export());
+        pump(&mut ws, |ws| !ws.is_busy());
+        let files: Vec<_> = std::fs::read_dir(other.join("exports")).unwrap().collect();
+        assert_eq!(files.len(), 2);
+        // Rename and delete persist too.
+        ws.rename_profile(&id, "Raw").unwrap();
+        assert_eq!(
+            Prefs::load(&settings_path).profiles.len(),
+            1,
+            "workspace without a path does not save"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

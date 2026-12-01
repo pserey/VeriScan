@@ -354,7 +354,7 @@ fn footer_actions(ui: &mut Ui, ws: &mut Workspace, active_pane: PaneId) {
 
     let export = state(ws.can_save(), Action::Export);
     if action_button(ui, "Export", export_primary, export).clicked() {
-        ws.save_selected();
+        ws.request_export();
     }
     let scan = state(ws.can_scan(), Action::Scan);
     if action_button(ui, "Scan", scan_primary, scan).clicked() {
