@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::export::ExportSettings;
 use crate::scanner::DeviceSummary;
 
 /// Identifies a scanner across sessions. USB names change when the device is
@@ -63,6 +64,17 @@ pub struct Prefs {
     /// Device key → source → Input selection.
     pub inputs: BTreeMap<String, BTreeMap<String, InputPrefs>>,
     pub base_folder: Option<PathBuf>,
+    /// Named export settings, in creation order.
+    pub profiles: Vec<ExportProfile>,
+}
+
+/// Named export settings. The base folder is not part of a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportProfile {
+    /// Stable across renames.
+    pub id: String,
+    pub name: String,
+    pub settings: ExportSettings,
 }
 
 impl Prefs {
@@ -83,6 +95,74 @@ impl Prefs {
         }
         *slot = input;
         true
+    }
+
+    pub fn profile(&self, id: &str) -> Option<&ExportProfile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    fn check_profile_name(&self, name: &str, except: Option<&str>) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Enter a profile name.".into());
+        }
+        if self
+            .profiles
+            .iter()
+            .any(|p| Some(p.id.as_str()) != except && p.name.eq_ignore_ascii_case(name))
+        {
+            return Err(format!(
+                "A profile named \u{201c}{name}\u{201d} already exists."
+            ));
+        }
+        Ok(name.to_owned())
+    }
+
+    /// Saves `settings` as a new profile and returns its ID.
+    pub fn add_profile(&mut self, name: &str, settings: ExportSettings) -> Result<String, String> {
+        let name = self.check_profile_name(name, None)?;
+        settings.validate()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let id = (0u32..)
+            .map(|n| format!("profile-{stamp:x}-{n}"))
+            .find(|id| self.profile(id).is_none())
+            .expect("an unused id");
+        self.profiles.push(ExportProfile {
+            id: id.clone(),
+            name,
+            settings,
+        });
+        Ok(id)
+    }
+
+    pub fn update_profile(&mut self, id: &str, settings: ExportSettings) -> Result<(), String> {
+        settings.validate()?;
+        let profile = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or("That profile no longer exists.")?;
+        profile.settings = settings;
+        Ok(())
+    }
+
+    pub fn rename_profile(&mut self, id: &str, name: &str) -> Result<(), String> {
+        let name = self.check_profile_name(name, Some(id))?;
+        let profile = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or("That profile no longer exists.")?;
+        profile.name = name;
+        Ok(())
+    }
+
+    pub fn delete_profile(&mut self, id: &str) -> bool {
+        let before = self.profiles.len();
+        self.profiles.retain(|p| p.id != id);
+        self.profiles.len() != before
     }
 
     /// Loads preferences; a missing or unreadable file gives the defaults.
@@ -126,6 +206,7 @@ pub fn default_base_folder() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::{Format, Naming, Scope};
 
     fn device(name: &str, model: &str) -> DeviceSummary {
         DeviceSummary {
@@ -178,8 +259,55 @@ mod tests {
             Prefs::load(&path).input("HP G4050", "Flatbed"),
             Some(&input)
         );
+        // Profiles survive a reload with their IDs.
+        let raw = ExportSettings {
+            format: Format::UnadjustedTiff,
+            scope: Scope::All,
+            subfolder: Some("exports".into()),
+            naming: Naming::Automatic,
+        };
+        let id = prefs.add_profile("Raw Subfolder", raw.clone()).unwrap();
+        prefs.save(&path).unwrap();
+        let loaded = Prefs::load(&path);
+        assert_eq!(loaded.profile(&id).unwrap().settings, raw);
         fs::write(&path, b"not json").unwrap();
         assert_eq!(Prefs::load(&path), Prefs::default());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn export_profiles_save_rename_update_delete() {
+        let mut prefs = Prefs::default();
+        let a = prefs.add_profile("Web", ExportSettings::default()).unwrap();
+        assert!(
+            prefs
+                .add_profile(" web ", ExportSettings::default())
+                .is_err(),
+            "names are unique"
+        );
+        assert!(prefs.add_profile("  ", ExportSettings::default()).is_err());
+        let bad = ExportSettings {
+            subfolder: Some("a/b".into()),
+            ..Default::default()
+        };
+        assert!(prefs.add_profile("Bad", bad.clone()).is_err());
+        let b = prefs
+            .add_profile("Archive", ExportSettings::default())
+            .unwrap();
+        assert_ne!(a, b);
+        prefs.rename_profile(&a, "Web JPEG").unwrap();
+        assert!(prefs.rename_profile(&b, "web jpeg").is_err());
+        prefs.rename_profile(&a, "Web JPEG").unwrap();
+        let jpeg = ExportSettings {
+            format: Format::Jpeg,
+            ..Default::default()
+        };
+        prefs.update_profile(&a, jpeg.clone()).unwrap();
+        assert!(prefs.update_profile(&a, bad).is_err());
+        assert_eq!(prefs.profile(&a).unwrap().settings, jpeg);
+        assert_eq!(prefs.profile(&a).unwrap().name, "Web JPEG");
+        assert!(prefs.delete_profile(&a));
+        assert!(!prefs.delete_profile(&a));
+        assert_eq!(prefs.profiles.len(), 1);
     }
 }
