@@ -3714,6 +3714,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_kittest",
+ "image",
  "libsane",
  "serde",
  "serde_json",

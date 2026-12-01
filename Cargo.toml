@@ -16,6 +16,7 @@ tiff = "0.11"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "snapshot", "eframe"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Dependency debug info made `target/` grow past 9 GB; keep it for our crate only.
 [profile.dev.package."*"]
