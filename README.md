@@ -10,6 +10,10 @@ Set preview and capture resolutions separately, and adjust colour without changi
 
 *Select the film frames you want to keep and capture them in a single scan.*
 
+![VeriScan's Captured view with two film frames in the session and TIFF export set to All items](docs/images/film-session.png)
+
+*Review both frames and export them as separate TIFF files.*
+
 ## Build from source
 
 VeriScan runs on Linux. Support for macOS and Windows is a future goal.
