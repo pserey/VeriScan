@@ -10,7 +10,7 @@ use eframe::egui;
 use veriscan::prefs::{self, Prefs};
 use veriscan::scanner::Scanner;
 use veriscan::scanner::sim::{SimBackend, SimDevice};
-use veriscan::ui::{app::VeriScanApp, dev_scene::DevScene, theme};
+use veriscan::ui::{APP_ICON, app::VeriScanApp, dev_scene::DevScene, theme};
 use veriscan::workspace::Workspace;
 
 struct Args {
@@ -55,6 +55,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("VeriScan")
             .with_app_id("veriscan")
+            .with_icon(Arc::clone(&APP_ICON))
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([560.0, 480.0]),
         ..Default::default()

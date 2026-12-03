@@ -8,6 +8,7 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2,
 };
 
+use super::APP_ICON;
 use super::canvas::{self, CanvasState, Textures};
 use super::components::{ButtonState, action_button, focus_ring, format_bytes, job_status};
 use super::inspector::{self, InspectorState, PaneId};
@@ -22,6 +23,7 @@ pub struct VeriScanApp {
     ws: Workspace,
     canvas: CanvasState,
     textures: Textures,
+    logo: Option<egui::TextureHandle>,
     inspector: InspectorState,
     confirm: Option<Confirm>,
     /// The user confirmed closing with unexported captures.
@@ -41,6 +43,7 @@ impl VeriScanApp {
             ws,
             canvas: CanvasState::default(),
             textures: Textures::default(),
+            logo: None,
             inspector: InspectorState::default(),
             confirm: None,
             allow_close: false,
@@ -165,6 +168,14 @@ impl eframe::App for VeriScanApp {
         let ids: Vec<u64> = self.ws.session.iter().map(|c| c.id).collect();
         self.textures.retain(&ids);
         let t = tokens();
+        let logo = self.logo.get_or_insert_with(|| {
+            let size = [APP_ICON.width as usize, APP_ICON.height as usize];
+            ui.ctx().load_texture(
+                "VeriScan logo",
+                egui::ColorImage::from_rgba_unmultiplied(size, &APP_ICON.rgba),
+                egui::TextureOptions::LINEAR,
+            )
+        });
 
         egui::Panel::top("device-bar")
             .frame(
@@ -172,7 +183,7 @@ impl eframe::App for VeriScanApp {
                     .fill(t.panel)
                     .inner_margin(Margin::symmetric(14, 8)),
             )
-            .show(ui, |ui| device_bar(ui, &mut self.ws));
+            .show(ui, |ui| device_bar(ui, &mut self.ws, logo));
         egui::Panel::bottom("footer")
             .frame(
                 Frame::NONE
@@ -225,12 +236,15 @@ impl eframe::App for VeriScanApp {
     }
 }
 
-fn device_bar(ui: &mut Ui, ws: &mut Workspace) {
+fn device_bar(ui: &mut Ui, ws: &mut Workspace, logo: &egui::TextureHandle) {
     let t = tokens();
     ui.horizontal(|ui| {
+        ui.image((logo.id(), Vec2::splat(24.0)));
         ui.label(RichText::new("VeriScan").strong().size(15.0).color(t.text));
         ui.add_space(12.0);
         let picker_label = ui.label(RichText::new("Scanner").color(t.muted_text));
+        // Leave room for Refresh and the connection status in narrow windows.
+        let picker_width = (ui.available_width() - 170.0).clamp(100.0, 260.0);
         let current = match (&ws.device, &ws.opening) {
             (_, Some(name)) => format!("Opening {name}…"),
             (Some(device), None) => device.summary.label(),
@@ -239,7 +253,8 @@ fn device_bar(ui: &mut Ui, ws: &mut Workspace) {
         };
         ui.add_enabled_ui(!ws.is_busy(), |ui| {
             ComboBox::from_id_salt("device.picker")
-                .width(260.0)
+                .width(picker_width)
+                .truncate()
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     let selected = ws.device.as_ref().map(|d| d.summary.name.clone());

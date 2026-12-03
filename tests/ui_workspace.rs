@@ -180,10 +180,10 @@ fn workspace_ui_preview_crop_scan_export_at_reference_size() {
 #[test]
 fn workspace_ui_with_enlarged_text_and_narrow_window() {
     // 150% UI scale at the reference size, then a window narrow enough that
-    // the inspector moves beneath the canvas.
+    // the inspector moves beneath the canvas at the minimum window width.
     for (name, size, zoom) in [
         ("08-scaled-150", REFERENCE, 1.5),
-        ("09-narrow", Vec2::new(620.0, 720.0), 1.0),
+        ("09-narrow", Vec2::new(560.0, 720.0), 1.0),
     ] {
         let (mut h, _) = harness(size, zoom);
         wait(&mut h, |ws| !ws.discovering);
@@ -191,6 +191,10 @@ fn workspace_ui_with_enlarged_text_and_narrow_window() {
         wait(&mut h, |ws| ws.device.is_some());
         click_footer(&h, "Preview");
         wait(&mut h, |ws| ws.preview.is_some() && !ws.is_busy());
+        let refresh = h.get_by_label("Refresh").rect();
+        let connected = h.get_by_label("Connected").rect();
+        assert!(refresh.right() <= connected.left());
+        assert!(connected.right() <= size.x);
         // Every action stays reachable.
         for label in [
             "Preview", "Scan", "Export", "Input", "Crop", "Color", "Output",
