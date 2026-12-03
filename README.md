@@ -1,28 +1,28 @@
 # VeriScan
 
-VeriScan is a Linux desktop app for scanning photos, documents, and film with SANE. Preview a scan, set the crop, and capture the image. Keep captures in one session to adjust colour, reorder pages, and export TIFF, PNG, JPEG, or an ordered PDF.
+VeriScan is a free, open-source desktop app for scanning documents, photos, and film.
 
-The Preview and Captured views show image rows as the scanner sends them. Once the scan finishes, VeriScan displays the completed image and keeps the original resolution and bit depth for export.
+Preview what's on the scanner, crop the area you want, and scan. Reorder pages and save them as a single PDF, or export images as TIFF, PNG, or JPEG.
+
+Set preview and capture resolutions separately, and adjust colour without changing the original capture. TIFF and PNG can preserve 16 bits per channel when your scanner supports it. For film, mark multiple frames in the preview and capture them in one pass.
 
 ## Build from source
 
-Install Rust 1.95 or later, libclang, pkg-config, and your distribution's SANE development files. Build and launch VeriScan from the source directory.
+VeriScan runs on Linux. Support for macOS and Windows is a future goal.
+
+Install Rust 1.95 or later, libclang, pkg-config, and your distribution's SANE development files. Run these commands from the source directory:
 
 ```sh
 cargo build --release --locked
 ./target/release/veriscan
 ```
 
-Pass `--simulated` to try its workflow with a virtual scanner.
+To try VeriScan without a scanner, run `./target/release/veriscan --simulated`.
 
 ## Set up your scanner
 
-VeriScan uses your system's SANE installation. Install your distribution's SANE package (`sane` on Arch), then connect and power on your scanner. Run `scanimage -L` as your normal user to check that SANE detects it. See the [SANE supported devices list](https://sane-project.gitlab.io/website/sane-mfgs.html) for compatibility information.
+Install your distribution's SANE package and run `scanimage -L` as your normal user to check that it detects your scanner. See the [SANE supported devices list](https://sane-project.gitlab.io/website/sane-mfgs.html) for compatibility.
 
-Available sources, resolutions, and colour modes depend on the scanner and its installed backend. Run `./target/release/veriscan-probe` to list the options SANE reports. Film scanning requires a transparency source. VeriScan preserves the original polarity of film negatives.
-
-## Use the keyboard
-
-Tab moves between controls. In the Crop pane, type a size or position into the numeric fields and press Enter. With the preview canvas focused, use the arrow keys to nudge a crop by 0.1 mm, or hold Shift for 1 mm. Use Alt+Left and Alt+Right to select the main crop or a sub-crop. Delete removes the selected sub-crop.
+Available scan settings depend on your scanner and its SANE backend. Film scanning requires a transparency source. Negatives are captured as negatives for conversion in a separate editor.
 
 VeriScan uses the [MIT License](LICENSE).
