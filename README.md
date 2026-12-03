@@ -21,7 +21,22 @@ Set preview and capture resolutions separately, and adjust colour without changi
 
 ## Run on Linux
 
-When an AppImage is available on the [Releases page](https://github.com/pserey/VeriScan/releases/latest), download the file ending in `x86_64.AppImage`, mark it executable, and run it. It uses your system's SANE runtime, scanner backends, and configuration. Install SANE as described below before scanning. If FUSE is unavailable, pass `--appimage-extract-and-run`.
+Download the x86_64 AppImage from the [latest release](https://github.com/pserey/VeriScan/releases/latest) and [install SANE](#set-up-your-scanner). The AppImage uses your system's SANE runtime, scanner backends, and configuration. You don't need Rust to run it.
+
+To verify the download, save the matching `.sha256` file in the same directory as the AppImage. Open a terminal in that directory and run the following command, replacing `0.1.2` with the version you downloaded:
+
+```sh
+sha256sum -c VeriScan-0.1.2-x86_64.AppImage.sha256
+```
+
+Make the AppImage executable and launch it:
+
+```sh
+chmod +x VeriScan-0.1.2-x86_64.AppImage
+./VeriScan-0.1.2-x86_64.AppImage
+```
+
+If FUSE is unavailable, add `--appimage-extract-and-run` to the launch command.
 
 ## Build from source
 
