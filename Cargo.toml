@@ -1,6 +1,6 @@
 [package]
 name = "veriscan"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.95"
 description = "Free, open-source scanning for documents, photos, and film"
