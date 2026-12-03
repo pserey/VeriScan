@@ -191,6 +191,7 @@ fn workspace_ui_with_enlarged_text_and_narrow_window() {
         wait(&mut h, |ws| ws.device.is_some());
         click_footer(&h, "Preview");
         wait(&mut h, |ws| ws.preview.is_some() && !ws.is_busy());
+        h.get_by_role_and_label(Role::Image, "VeriScan");
         let refresh = h.get_by_label("Refresh").rect();
         let connected = h.get_by_label("Connected").rect();
         assert!(refresh.right() <= connected.left());

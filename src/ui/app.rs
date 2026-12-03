@@ -8,7 +8,6 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2,
 };
 
-use super::APP_ICON;
 use super::canvas::{self, CanvasState, Textures};
 use super::components::{ButtonState, action_button, focus_ring, format_bytes, job_status};
 use super::inspector::{self, InspectorState, PaneId};
@@ -169,10 +168,12 @@ impl eframe::App for VeriScanApp {
         self.textures.retain(&ids);
         let t = tokens();
         let logo = self.logo.get_or_insert_with(|| {
-            let size = [APP_ICON.width as usize, APP_ICON.height as usize];
+            let logo = eframe::icon_data::from_png_bytes(include_bytes!("veriscan-logo-dark.png"))
+                .expect("the embedded VeriScan logo must be a valid PNG");
+            let size = [logo.width as usize, logo.height as usize];
             ui.ctx().load_texture(
                 "VeriScan logo",
-                egui::ColorImage::from_rgba_unmultiplied(size, &APP_ICON.rgba),
+                egui::ColorImage::from_rgba_unmultiplied(size, &logo.rgba),
                 egui::TextureOptions::LINEAR,
             )
         });
@@ -239,8 +240,10 @@ impl eframe::App for VeriScanApp {
 fn device_bar(ui: &mut Ui, ws: &mut Workspace, logo: &egui::TextureHandle) {
     let t = tokens();
     ui.horizontal(|ui| {
-        ui.image((logo.id(), Vec2::splat(24.0)));
-        ui.label(RichText::new("VeriScan").strong().size(15.0).color(t.text));
+        let logo_size = logo.size_vec2();
+        ui.add(
+            egui::Image::new((logo.id(), logo_size * (24.0 / logo_size.y))).alt_text("VeriScan"),
+        );
         ui.add_space(12.0);
         let picker_label = ui.label(RichText::new("Scanner").color(t.muted_text));
         // Leave room for Refresh and the connection status in narrow windows.
