@@ -25,20 +25,4 @@ Available sources, resolutions, and colour modes depend on the scanner and its i
 
 Tab moves between controls. In the Crop pane, type a size or position into the numeric fields and press Enter. With the preview canvas focused, use the arrow keys to nudge a crop by 0.1 mm, or hold Shift for 1 mm. Use Alt+Left and Alt+Right to select the main crop or a sub-crop. Delete removes the selected sub-crop.
 
-## Build a local Arch package
-
-Install `base-devel` and check out the Git tag you want to package. Run these commands from the repository root to build from that revision and install the package.
-
-```sh
-build_dir=$(mktemp -d)
-cp packaging/arch/PKGBUILD "$build_dir/"
-git archive --format=tar.gz --prefix=veriscan-0.1.0/ \
-  -o "$build_dir/veriscan-0.1.0.tar.gz" HEAD
-cd "$build_dir"
-makepkg -s
-sudo pacman -U ./veriscan-0.1.0-1-x86_64.pkg.tar.zst
-```
-
-Open VeriScan from your application launcher.
-
 VeriScan uses the [MIT License](LICENSE).
