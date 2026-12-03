@@ -19,6 +19,10 @@ Set preview and capture resolutions separately, and adjust colour without changi
 
 *Review both frames and export them as separate TIFF files.*
 
+## Run on Linux
+
+When an AppImage is available on the [Releases page](https://github.com/pserey/VeriScan/releases/latest), download the file ending in `x86_64.AppImage`, mark it executable, and run it. It uses your system's SANE runtime, scanner backends, and configuration. Install SANE as described below before scanning. If FUSE is unavailable, pass `--appimage-extract-and-run`.
+
 ## Build from source
 
 VeriScan runs on Linux. Support for macOS and Windows is a future goal.

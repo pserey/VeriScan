@@ -1,0 +1,78 @@
+name: Linux AppImage
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential desktop-file-utils file jq libclang-dev libegl1 libgl1 libsane-dev \
+            libxcursor1 libxi6 libxkbcommon-x11-0 libxrandr2 mesa-vulkan-drivers \
+            pkg-config xauth xvfb
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
+      - name: Build AppImage
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: bash packaging/appimage/build.sh "$RUNNER_TEMP/release" "$RELEASE_TAG"
+      - name: Test host SANE and smoke-test AppImage
+        run: |
+          cargo test --locked --release --lib --test sane_test_backend
+          bash packaging/appimage/smoke-test.sh "$RUNNER_TEMP"/release/*.AppImage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: veriscan-appimage-x86_64
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-22.04
+    concurrency:
+      group: appimage-${{ github.event.release.tag_name }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: veriscan-appimage-x86_64
+          path: release
+      - name: Attach files to the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          assets=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq .assets)
+          pending=()
+          for file in release/*.AppImage release/*.sha256; do
+            name=${file##*/}
+            if jq -e --arg name "$name" 'any(.[]; .name == $name)' <<< "$assets" > /dev/null; then
+              expected=$(sha256sum "$file")
+              existing=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .digest' <<< "$assets")
+              if [[ "$existing" != "sha256:${expected%% *}" ]]; then
+                echo "Release already has a different $name" >&2
+                exit 1
+              fi
+            else
+              pending+=("$file")
+            fi
+          done
+          if ((${#pending[@]} > 0)); then
+            gh release upload -- "$RELEASE_TAG" "${pending[@]}"
+          fi
