@@ -1,4 +1,9 @@
-# VeriScan
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/veriscan-logo-dark.svg">
+    <img src="docs/images/veriscan-logo-light.svg" alt="VeriScan" width="360">
+  </picture>
+</h1>
 
 VeriScan is a free, open-source desktop app for scanning documents, photos, and film.
 
