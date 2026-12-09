@@ -2,7 +2,9 @@
 //! and a crop inside the item's frame. No UI context is needed, so every
 //! rule here is unit-tested.
 
-use crate::scanner::{Samples, ScanImage};
+use crate::crop_set::CropSet;
+use crate::extract;
+use crate::scanner::{Area, Samples, ScanImage};
 
 /// A rectangle in whole pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,11 +145,71 @@ impl Orientation {
 }
 
 /// Edits applied to a captured item, in this order: crop, then orientation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Edits {
-    /// In the item's frame pixels.
+    /// In the item's frame pixels, before `angle` turns it about its centre.
     pub crop: PixelRect,
+    /// Degrees, clockwise in the frame.
+    pub angle: f64,
     pub orientation: Orientation,
+}
+
+/// Degrees below which a crop counts as straight.
+const STRAIGHT: f64 = 1e-6;
+
+/// The crop rectangle in a `width` × `height` frame, turned by `angle`
+/// about its centre, in pixel units.
+pub fn crop_geometry(rect: PixelRect, angle: f64) -> CropSet {
+    let mut crops = CropSet::new(Area {
+        x: f64::from(rect.x),
+        y: f64::from(rect.y),
+        width: f64::from(rect.width),
+        height: f64::from(rect.height),
+    });
+    crops.angle = angle;
+    crops
+}
+
+/// Whether the turned crop stays on a `width` × `height` frame, within a
+/// pixel of rounding.
+pub fn crop_fits(rect: PixelRect, angle: f64, width: u32, height: u32) -> bool {
+    let (w, h) = (f64::from(width), f64::from(height));
+    crop_geometry(rect, angle)
+        .corners()
+        .iter()
+        .all(|&(x, y)| x >= -1.0 && y >= -1.0 && x <= w + 1.0 && y <= h + 1.0)
+}
+
+/// The pixels of `rect` turned by `angle`, resampled upright. A straight
+/// crop copies whole pixels.
+pub fn crop_rotated(image: &ScanImage, rect: PixelRect, angle: f64) -> ScanImage {
+    if angle.abs() < STRAIGHT || image.dpi <= 0.0 {
+        return crop(image, rect);
+    }
+    // `extract` works in mm at the image's dpi.
+    let mm = 25.4 / image.dpi;
+    let acquired = Area {
+        x: 0.0,
+        y: 0.0,
+        width: f64::from(image.width) * mm,
+        height: f64::from(image.height) * mm,
+    };
+    let mut crops = CropSet::new(Area {
+        x: f64::from(rect.x) * mm,
+        y: f64::from(rect.y) * mm,
+        width: f64::from(rect.width) * mm,
+        height: f64::from(rect.height) * mm,
+    });
+    crops.angle = angle;
+    match extract::extract_in(image, acquired, &crops) {
+        Ok(mut images) if images.len() == 1 => {
+            let mut out = images.remove(0);
+            out.area = None;
+            out
+        }
+        // Off the frame: keep the straight crop rather than nothing.
+        _ => crop(image, rect),
+    }
 }
 
 fn map_samples<T: Copy>(data: &[T], channels: usize, f: impl Fn(&mut Vec<T>, &[T])) -> Vec<T> {
@@ -360,6 +422,44 @@ mod tests {
             assert_eq!(pixels(&oriented_crop), pixels(&crop_of_oriented), "{o:?}");
             assert_eq!(o.unmap_rect(mapped, 3, 2), rect, "{o:?}");
         }
+    }
+
+    #[test]
+    fn rotated_crop_resamples_and_straight_crop_copies() {
+        // A 40 × 40 image whose value is the column, so a half turn reverses it.
+        let data: Vec<u8> = (0..40 * 40).map(|i| (i % 40) as u8).collect();
+        let image = ScanImage {
+            width: 40,
+            height: 40,
+            channels: 1,
+            samples: Samples::Eight(data),
+            dpi: 254.0,
+            area: None,
+            source: None,
+        };
+        let rect = PixelRect {
+            x: 10,
+            y: 10,
+            width: 20,
+            height: 10,
+        };
+        assert_eq!(
+            pixels(&crop_rotated(&image, rect, 0.0)),
+            pixels(&crop(&image, rect))
+        );
+        let turned = crop_rotated(&image, rect, 180.0);
+        assert_eq!((turned.width, turned.height), (20, 10));
+        let row: Vec<u8> = pixels(&turned)[..20].to_vec();
+        assert!(row[0] > row[19], "a half turn reads right to left: {row:?}");
+        assert!((i32::from(row[0]) - 29).abs() <= 1 && (i32::from(row[19]) - 10).abs() <= 1);
+
+        assert!(crop_fits(rect, 30.0, 40, 40));
+        let whole = PixelRect::full(40, 40);
+        assert!(crop_fits(whole, 0.0, 40, 40));
+        assert!(
+            !crop_fits(whole, 30.0, 40, 40),
+            "turned corners leave the frame"
+        );
     }
 
     #[test]

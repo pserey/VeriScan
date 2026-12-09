@@ -923,3 +923,53 @@ fn shift_selected_items_rotate_and_flip_together() {
     h.step();
     assert!(h.state().workspace().post_crop.is_none());
 }
+
+#[test]
+fn item_crop_turns_with_its_rotation_handle() {
+    let (mut h, _control) = harness(REFERENCE, 1.0);
+    one_full_scan(&mut h);
+    let (w, hgt) = {
+        let c = &h.state().workspace().session[0];
+        (c.image.width, c.image.height)
+    };
+    crop_tool_click(&mut h);
+    // Shrink the crop to the middle so a turn fits on the scan.
+    let inner = veriscan::edit::PixelRect {
+        x: w / 4,
+        y: hgt / 4,
+        width: w / 2,
+        height: hgt / 2,
+    };
+    h.state_mut()
+        .workspace_mut()
+        .set_post_crop_draft(inner, 0.0);
+    h.step();
+    let view = h.state().canvas_viewport().expect("canvas drawn");
+    let dpi = h.state().workspace().session[0].image.dpi;
+    let mm = |px: u32| f64::from(px) * 25.4 / dpi;
+    // The knob hangs above the top edge's centre; drag it to the right.
+    let top = view.to_screen(mm(w / 2), mm(hgt / 4));
+    let knob = top - Vec2::new(0.0, 26.0);
+    let centre = view.to_screen(mm(w / 2), mm(hgt / 2));
+    let to = centre + (knob - centre).length() * Vec2::new(0.26, -0.97);
+    h.drag_at(knob);
+    h.step();
+    for i in 1..=5 {
+        h.hover_at(knob + (to - knob) * (i as f32 / 5.0));
+        h.step();
+    }
+    h.drop_at(to);
+    h.step();
+    shot(&mut h, "20-item-crop-turned");
+    let angle = h.state().workspace().post_crop.as_ref().unwrap().angle;
+    assert!(
+        (angle - 15.0).abs() < 2.0,
+        "turned clockwise about 15°: {angle}"
+    );
+    h.key_press(Key::Enter);
+    h.step();
+    let c = &h.state().workspace().session[0];
+    assert!(h.state().workspace().post_crop.is_none());
+    assert!((c.edits.angle - angle).abs() < 1e-9);
+    assert_eq!((c.image.width, c.image.height), (inner.width, inner.height));
+}

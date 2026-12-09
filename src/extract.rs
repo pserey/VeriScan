@@ -57,6 +57,16 @@ pub fn extract(raster: &ScanImage, crops: &CropSet) -> Result<Vec<ScanImage>, Ex
     let acquired = raster
         .area
         .ok_or_else(|| ExtractError("the scanner did not report the acquired area".into()))?;
+    extract_in(raster, acquired, crops)
+}
+
+/// Like [`extract`], with the raster placed at `acquired` (mm) instead of
+/// the area the scanner reported.
+pub fn extract_in(
+    raster: &ScanImage,
+    acquired: Area,
+    crops: &CropSet,
+) -> Result<Vec<ScanImage>, ExtractError> {
     if raster.dpi <= 0.0 {
         return Err(ExtractError("the acquisition has no resolution".into()));
     }

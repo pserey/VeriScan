@@ -164,6 +164,7 @@ impl Capture {
             origin,
             edits: Edits {
                 crop: origin,
+                angle: 0.0,
                 orientation: Orientation::default(),
             },
             adjust: Adjustments::default(),
@@ -175,20 +176,22 @@ impl Capture {
 
     /// Whether the item differs from what was captured.
     pub fn is_edited(&self) -> bool {
-        self.edits.crop != self.origin || !self.edits.orientation.is_identity()
+        self.edits.crop != self.origin
+            || self.edits.angle != 0.0
+            || !self.edits.orientation.is_identity()
     }
 
     /// Renders `image` from the original or the frame, and the edits.
     fn render(&self) -> Arc<ScanImage> {
         let orientation = self.edits.orientation;
-        let cropped = if self.edits.crop == self.origin {
+        let cropped = if self.edits.crop == self.origin && self.edits.angle == 0.0 {
             // Unchanged crop: the original, exactly as extracted.
             if orientation.is_identity() {
                 return Arc::clone(&self.original);
             }
             return Arc::new(edit::orient(&self.original, orientation));
         } else {
-            edit::crop(&self.frame, self.edits.crop)
+            edit::crop_rotated(&self.frame, self.edits.crop, self.edits.angle)
         };
         Arc::new(edit::orient(&cropped, orientation))
     }
@@ -201,8 +204,10 @@ pub struct PostCrop {
     /// The item's frame with the item's orientation, as the canvas shows it.
     pub frame: Arc<ScanImage>,
     pub orientation: Orientation,
-    /// The crop being edited, in unoriented frame pixels.
+    /// The crop being edited, in unoriented frame pixels, before `angle`.
     pub draft: PixelRect,
+    /// Degrees, clockwise in the unoriented frame.
+    pub angle: f64,
     /// Changes with `frame`, for texture caching.
     pub revision: u64,
 }
@@ -212,6 +217,21 @@ impl PostCrop {
     pub fn shown_draft(&self) -> PixelRect {
         let (w, h) = self.orientation.size(self.frame.width, self.frame.height);
         self.orientation.map_rect(self.draft, w, h)
+    }
+
+    /// The draft's angle as the canvas shows it: a mirror reverses it.
+    pub fn shown_angle(&self) -> f64 {
+        if self.orientation.mirrored {
+            -self.angle
+        } else {
+            self.angle
+        }
+    }
+
+    /// Whether the turned draft stays on the frame, so it can be applied.
+    pub fn fits(&self) -> bool {
+        let (w, h) = self.orientation.size(self.frame.width, self.frame.height);
+        edit::crop_fits(self.draft, self.angle, w, h)
     }
 }
 
@@ -1074,6 +1094,7 @@ impl Workspace {
         let ids = self.selected_ids();
         self.update_many(&ids, |c| Edits {
             crop: c.origin,
+            angle: 0.0,
             orientation: Orientation::default(),
         })
     }
@@ -1086,11 +1107,20 @@ impl Workspace {
             && self.can_edit_items()
     }
 
-    /// Sets the item's crop, in its frame's pixels.
-    pub fn crop_item(&mut self, id: u64, rect: PixelRect) -> bool {
-        self.update_edits(id, |c| Edits {
-            crop: rect.clamp_to(c.frame.width, c.frame.height),
-            ..c.edits
+    /// Sets the item's crop, in its frame's pixels, turned by `angle`
+    /// degrees about its centre. A turned crop must stay on the frame.
+    pub fn crop_item(&mut self, id: u64, rect: PixelRect, angle: f64) -> bool {
+        self.update_edits(id, |c| {
+            let crop = rect.clamp_to(c.frame.width, c.frame.height);
+            let fits = edit::crop_fits(crop, angle, c.frame.width, c.frame.height);
+            if !fits {
+                return c.edits;
+            }
+            Edits {
+                crop,
+                angle: if angle.abs() < 1e-6 { 0.0 } else { angle },
+                ..c.edits
+            }
         })
     }
 
@@ -1098,6 +1128,7 @@ impl Workspace {
     pub fn reset_item_edits(&mut self, id: u64) -> bool {
         self.update_edits(id, |c| Edits {
             crop: c.origin,
+            angle: 0.0,
             orientation: Orientation::default(),
         })
     }
@@ -1110,21 +1141,21 @@ impl Workspace {
         let Some(capture) = self.selected_capture() else {
             return false;
         };
-        let (id, draft) = (capture.id, capture.edits.crop);
+        let (id, draft, angle) = (capture.id, capture.edits.crop, capture.edits.angle);
         self.post_crop = None;
-        self.sync_post_crop_for(id, draft);
+        self.sync_post_crop_for(id, draft, angle);
         self.post_crop.is_some()
     }
 
     /// Re-renders the open crop edit's frame after the item changed.
     fn sync_post_crop(&mut self) {
         if let Some(post) = &self.post_crop {
-            let (id, draft) = (post.id, post.draft);
-            self.sync_post_crop_for(id, draft);
+            let (id, draft, angle) = (post.id, post.draft, post.angle);
+            self.sync_post_crop_for(id, draft, angle);
         }
     }
 
-    fn sync_post_crop_for(&mut self, id: u64, draft: PixelRect) {
+    fn sync_post_crop_for(&mut self, id: u64, draft: PixelRect, angle: f64) {
         let Some(capture) = self.session.iter().find(|c| c.id == id) else {
             self.post_crop = None;
             return;
@@ -1135,6 +1166,7 @@ impl Workspace {
             && post.orientation == orientation
         {
             post.draft = draft;
+            post.angle = angle;
             return;
         }
         self.next_revision += 1;
@@ -1143,13 +1175,20 @@ impl Workspace {
             frame: Arc::new(edit::orient(&capture.frame, orientation)),
             orientation,
             draft,
+            angle,
             revision: self.next_revision,
         });
     }
 
-    /// Moves the draft crop, given as the canvas shows it.
-    pub fn set_post_crop_draft(&mut self, shown: PixelRect) {
+    /// Moves the draft crop, given as the canvas shows it: a rectangle and
+    /// the degrees it is turned clockwise about its centre.
+    pub fn set_post_crop_draft(&mut self, shown: PixelRect, shown_angle: f64) {
         if let Some(post) = &mut self.post_crop {
+            post.angle = if post.orientation.mirrored {
+                -shown_angle
+            } else {
+                shown_angle
+            };
             let (fw, fh) = (post.frame.width, post.frame.height);
             // Quarter turns only swap the sides, so this is the unoriented size.
             let (w, h) = post.orientation.size(fw, fh);
@@ -1166,13 +1205,21 @@ impl Workspace {
             && let Some(capture) = self.session.iter().find(|c| c.id == post.id)
         {
             post.draft = capture.origin;
+            post.angle = 0.0;
         }
     }
 
-    /// Applies the draft crop and closes the crop edit.
-    pub fn apply_post_crop(&mut self) {
-        if let Some(post) = self.post_crop.take() {
-            self.crop_item(post.id, post.draft);
+    /// Applies the draft crop and closes the crop edit. A turned crop that
+    /// leaves the frame stays open instead.
+    pub fn apply_post_crop(&mut self) -> bool {
+        match &self.post_crop {
+            Some(post) if post.fits() => {
+                let (id, draft, angle) = (post.id, post.draft, post.angle);
+                self.post_crop = None;
+                self.crop_item(id, draft, angle);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -2396,7 +2443,7 @@ mod tests {
             width: w / 2,
             height: h / 3,
         };
-        ws.set_post_crop_draft(inner);
+        ws.set_post_crop_draft(inner, 0.0);
         ws.apply_post_crop();
         assert!(ws.post_crop.is_none());
         let c = &ws.session[0];
@@ -2405,7 +2452,7 @@ mod tests {
 
         // Back out to the whole scan again.
         assert!(ws.begin_post_crop());
-        ws.set_post_crop_draft(PixelRect::full(w, h));
+        ws.set_post_crop_draft(PixelRect::full(w, h), 0.0);
         ws.apply_post_crop();
         assert!(!ws.session[0].is_edited());
     }
@@ -2430,7 +2477,7 @@ mod tests {
             width: 5,
             height: 7,
         };
-        ws.set_post_crop_draft(shown);
+        ws.set_post_crop_draft(shown, 0.0);
         assert_eq!(ws.post_crop.as_ref().unwrap().shown_draft(), shown);
         ws.apply_post_crop();
         let c = &ws.session[0];
@@ -2492,7 +2539,7 @@ mod tests {
         ws.select_capture(id);
         assert!(ws.begin_post_crop());
         let full = PixelRect::full(px(30.0), px(120.0));
-        ws.set_post_crop_draft(full);
+        ws.set_post_crop_draft(full, 0.0);
         ws.apply_post_crop();
         let a = &ws.session[0];
         assert_eq!((a.image.width, a.image.height), (full.width, full.height));
@@ -2561,6 +2608,50 @@ mod tests {
             notice.text.starts_with("Calibrated for Flatbed at"),
             "{notice:?}"
         );
+    }
+
+    #[test]
+    fn post_crop_turns_the_crop_and_refuses_one_that_leaves_the_scan() {
+        let (mut ws, _control) = with_captures(1);
+        let id = ws.session[0].id;
+        let (w, h) = (ws.session[0].original.width, ws.session[0].original.height);
+        ws.flip_item(id, true);
+        assert!(ws.begin_post_crop());
+        let inner = PixelRect {
+            x: w / 4,
+            y: h / 4,
+            width: w / 2,
+            height: h / 2,
+        };
+        // A mirror reverses the angle between the canvas and the frame.
+        ws.set_post_crop_draft(inner, 10.0);
+        let post = ws.post_crop.as_ref().unwrap();
+        assert_eq!((post.angle, post.shown_angle()), (-10.0, 10.0));
+        assert!(post.fits());
+        assert!(ws.apply_post_crop());
+        let c = &ws.session[0];
+        assert_eq!(c.edits.angle, -10.0);
+        assert!(c.is_edited());
+        assert_eq!((c.image.width, c.image.height), (w / 2, h / 2));
+        let expected = edit::orient(
+            &edit::crop_rotated(&c.frame, c.edits.crop, -10.0),
+            c.edits.orientation,
+        );
+        assert!(same_samples(&c.image, &expected));
+
+        // The whole scan turned no longer fits: Apply keeps the crop open.
+        assert!(ws.begin_post_crop());
+        assert_eq!(ws.post_crop.as_ref().unwrap().shown_angle(), 10.0);
+        ws.set_post_crop_draft(PixelRect::full(w, h), 20.0);
+        assert!(!ws.post_crop.as_ref().unwrap().fits());
+        assert!(!ws.apply_post_crop());
+        assert!(ws.post_crop.is_some());
+        assert_eq!(ws.session[0].edits.angle, -10.0, "unchanged");
+        ws.cancel_post_crop();
+
+        assert!(ws.reset_item_edits(id));
+        assert_eq!(ws.session[0].edits.angle, 0.0);
+        assert!(!ws.session[0].is_edited());
     }
 
     // ----- multi-selection -----------------------------------------------------
