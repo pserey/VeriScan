@@ -1,6 +1,7 @@
 pub mod color;
 pub mod crop;
 pub mod crop_set;
+pub mod edit;
 pub mod export;
 pub mod extract;
 pub mod prefs;

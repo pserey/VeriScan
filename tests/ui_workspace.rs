@@ -749,6 +749,104 @@ fn session_ui_colour_reorder_export_profile_and_confirmations() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// Opens the simulated flatbed and scans the full area once.
+fn one_full_scan(h: &mut Harness<'_, VeriScanApp>) {
+    wait(h, |ws| !ws.discovering);
+    h.get_by_label("Open Simulated flatbed").click();
+    wait(h, |ws| ws.device.is_some());
+    click_footer(h, "Scan");
+    h.step();
+    wait(h, |ws| ws.session.len() == 1 && !ws.is_busy());
+}
+
+#[test]
+fn captured_items_rotate_flip_and_crop_from_the_session_and_canvas() {
+    let (mut h, _control) = harness(REFERENCE, 1.0);
+    one_full_scan(&mut h);
+    let (w, hgt) = {
+        let c = &h.state().workspace().session[0];
+        (c.image.width, c.image.height)
+    };
+
+    // `]` turns the shown item right and `[` turns it back.
+    h.key_press(Key::CloseBracket);
+    h.step();
+    let c = &h.state().workspace().session[0];
+    assert_eq!((c.image.width, c.image.height), (hgt, w));
+    shot(&mut h, "15-rotated-right");
+    h.key_press(Key::OpenBracket);
+    h.step();
+    assert!(!h.state().workspace().session[0].is_edited());
+
+    // The session strip's Edit menu flips the item.
+    h.get_by_label("Edit").click();
+    h.step();
+    h.step();
+    shot(&mut h, "16-edit-menu");
+    h.get_by_label("Flip horizontally").click();
+    h.step();
+    assert!(h.state().workspace().session[0].edits.orientation.mirrored);
+    h.get_by_label("Edit").click();
+    h.step();
+    h.step();
+    h.get_by_label("Reset edits").click();
+    h.step();
+    h.step();
+    assert!(!h.state().workspace().session[0].is_edited());
+    assert!(h.query_by_label("Reset edits").is_none(), "the menu closed");
+
+    // The canvas toolbar's Crop opens the whole scan with the crop on top.
+    crop_tool_click(&mut h);
+    let view = h.state().canvas_viewport().expect("canvas drawn");
+    let dpi = h.state().workspace().session[0].image.dpi;
+    let mm = |px: u32| f64::from(px) * 25.4 / dpi;
+    // Drag the bottom-right corner to the middle of the scan.
+    let from = view.to_screen(mm(w), mm(hgt));
+    let to = view.to_screen(mm(w) / 2.0, mm(hgt) / 2.0);
+    h.drag_at(from);
+    h.step();
+    for i in 1..=5 {
+        h.hover_at(from + (to - from) * (i as f32 / 5.0));
+        h.step();
+    }
+    h.drop_at(to);
+    h.step();
+    shot(&mut h, "17-post-crop");
+    let draft = h.state().workspace().post_crop.as_ref().unwrap().draft;
+    assert!(draft.width.abs_diff(w / 2) <= 2, "{draft:?}");
+    assert!(draft.height.abs_diff(hgt / 2) <= 2, "{draft:?}");
+    // Enter applies the crop.
+    h.key_press(Key::Enter);
+    h.step();
+    let ws = h.state().workspace();
+    assert!(ws.post_crop.is_none());
+    assert_eq!(
+        (ws.session[0].image.width, ws.session[0].image.height),
+        (draft.width, draft.height)
+    );
+    // Escape leaves a crop edit without changing the item.
+    crop_tool_click(&mut h);
+    h.key_press(Key::Escape);
+    h.step();
+    assert!(h.state().workspace().post_crop.is_none());
+    assert_eq!(h.state().workspace().session[0].edits.crop, draft);
+
+    // Output has Browse; this scanner offers no calibration.
+    h.get_by_label("Output").click();
+    h.step();
+    assert!(h.query_by_label("Browse…").is_some());
+    h.get_by_label("Input").click();
+    h.step();
+    assert!(h.query_by_label("Calibrate").is_none());
+}
+
+fn crop_tool_click(h: &mut Harness<'_, VeriScanApp>) {
+    h.get_by_label("Crop…").click();
+    h.step();
+    h.step();
+    assert!(h.state().workspace().post_crop.is_some());
+}
+
 #[test]
 fn calibrate_button_runs_the_drivers_calibration() {
     let device = SimDevice {

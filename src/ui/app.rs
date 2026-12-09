@@ -164,6 +164,7 @@ impl eframe::App for VeriScanApp {
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Close);
         }
+        item_shortcuts(ui, &mut self.ws);
         let ids: Vec<u64> = self.ws.session.iter().map(|c| c.id).collect();
         self.textures.retain(&ids);
         let t = tokens();
@@ -300,6 +301,64 @@ fn device_bar(ui: &mut Ui, ws: &mut Workspace, logo: &egui::TextureHandle) {
     });
 }
 
+/// `[` and `]` turn the shown item left and right, unless text is being typed.
+fn item_shortcuts(ui: &mut Ui, ws: &mut Workspace) {
+    if ws.view != View::Captured || ui.ctx().text_edit_focused() {
+        return;
+    }
+    let Some(id) = ws.selected_capture().map(|c| c.id) else {
+        return;
+    };
+    let (left, right) = ui.input_mut(|i| {
+        (
+            i.consume_key(egui::Modifiers::NONE, Key::OpenBracket),
+            i.consume_key(egui::Modifiers::NONE, Key::CloseBracket),
+        )
+    });
+    if left || right {
+        ws.rotate_item(id, right);
+    }
+}
+
+/// Edit actions for one item, for the Edit menu and the item's context menu.
+fn item_edit_menu(ui: &mut Ui, ws: &mut Workspace, id: u64) {
+    let enabled = ws.can_edit_items();
+    let edited = ws
+        .session
+        .iter()
+        .find(|c| c.id == id)
+        .is_some_and(|c| c.is_edited());
+    let item = |ui: &mut Ui, label: &str, shortcut: &str, on: bool| {
+        let mut button = egui::Button::new(label);
+        if !shortcut.is_empty() {
+            button = button.shortcut_text(shortcut);
+        }
+        ui.add_enabled(enabled && on, button).clicked()
+    };
+    if item(ui, "Rotate left", "[", true) {
+        ws.rotate_item(id, false);
+    }
+    if item(ui, "Rotate right", "]", true) {
+        ws.rotate_item(id, true);
+    }
+    if item(ui, "Flip horizontally", "", true) {
+        ws.flip_item(id, true);
+    }
+    if item(ui, "Flip vertically", "", true) {
+        ws.flip_item(id, false);
+    }
+    ui.separator();
+    if item(ui, "Crop…", "", true) {
+        ws.select_capture(id);
+        ws.begin_post_crop();
+        ui.close();
+    }
+    if item(ui, "Reset edits", "", edited) {
+        ws.reset_item_edits(id);
+        ui.close();
+    }
+}
+
 /// What the session strip asks the shell to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionRequest {
@@ -363,6 +422,15 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
             {
                 ws.move_capture(id, -1);
             }
+            ui.add_enabled_ui(selected.is_some(), |ui| {
+                ui.menu_button("Edit", |ui| {
+                    if let Some(id) = selected {
+                        item_edit_menu(ui, ws, id);
+                    }
+                })
+                .response
+                .on_hover_text("Rotate, flip, or crop the selected item");
+            });
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("thumbnails")
@@ -496,6 +564,36 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
                                     response.request_focus();
                                     ws.select_capture(id);
                                 }
+                                response.context_menu(|ui| {
+                                    ws.select_capture(id);
+                                    item_edit_menu(ui, ws, id);
+                                    ui.separator();
+                                    let position = ws.session.iter().position(|c| c.id == id);
+                                    let last = ws.session.len().saturating_sub(1);
+                                    let idle = !ws.is_busy();
+                                    if ui
+                                        .add_enabled(
+                                            idle && position.is_some_and(|p| p > 0),
+                                            egui::Button::new("Move left"),
+                                        )
+                                        .clicked()
+                                    {
+                                        ws.move_capture(id, -1);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            idle && position.is_some_and(|p| p < last),
+                                            egui::Button::new("Move right"),
+                                        )
+                                        .clicked()
+                                    {
+                                        ws.move_capture(id, 1);
+                                    }
+                                    if ui.add_enabled(idle, egui::Button::new("Remove")).clicked() {
+                                        ws.remove_capture(id);
+                                        ui.close();
+                                    }
+                                });
                             }
                         });
                     });

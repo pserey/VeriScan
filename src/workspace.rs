@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::color::{self, Adjustments, Setting};
 use crate::crop::{Field, Preset};
 use crate::crop_set::{self, CropSet, Selected};
+use crate::edit::{self, Edits, Orientation, PixelRect};
 use crate::export::{self, ExportSettings, Scope};
 use crate::extract;
 use crate::prefs::{self, DeviceRef, InputPrefs, Prefs};
@@ -130,15 +131,88 @@ pub struct PreviewImage {
 #[derive(Debug, Clone)]
 pub struct Capture {
     pub id: u64,
-    /// The acquired (or extracted) samples, never modified.
+    /// The item as shown and exported: `original` with its edits.
     pub image: Arc<ScanImage>,
+    /// The acquired (or extracted) samples, never modified.
+    pub original: Arc<ScanImage>,
+    /// The area a crop edit can reach: the main crop for a sub-crop, else
+    /// the original itself. Shared by every item of one pass.
+    pub frame: Arc<ScanImage>,
+    /// Where `original` lies in `frame`.
+    pub origin: PixelRect,
+    pub edits: Edits,
     pub adjust: Adjustments,
-    /// Changes with the adjustments, for texture caching.
+    /// Changes with the adjustments and edits, for texture caching.
     pub revision: u64,
     /// The last file this item was exported to.
     pub saved_to: Option<PathBuf>,
     /// Exported, and unchanged since.
     pub exported: bool,
+}
+
+impl Capture {
+    fn new(id: u64, original: Arc<ScanImage>, frame: Option<(Arc<ScanImage>, PixelRect)>) -> Self {
+        let (frame, origin) = frame.unwrap_or_else(|| {
+            let full = PixelRect::full(original.width, original.height);
+            (Arc::clone(&original), full)
+        });
+        Self {
+            id,
+            image: Arc::clone(&original),
+            original,
+            frame,
+            origin,
+            edits: Edits {
+                crop: origin,
+                orientation: Orientation::default(),
+            },
+            adjust: Adjustments::default(),
+            revision: 0,
+            saved_to: None,
+            exported: false,
+        }
+    }
+
+    /// Whether the item differs from what was captured.
+    pub fn is_edited(&self) -> bool {
+        self.edits.crop != self.origin || !self.edits.orientation.is_identity()
+    }
+
+    /// Renders `image` from the original or the frame, and the edits.
+    fn render(&self) -> Arc<ScanImage> {
+        let orientation = self.edits.orientation;
+        let cropped = if self.edits.crop == self.origin {
+            // Unchanged crop: the original, exactly as extracted.
+            if orientation.is_identity() {
+                return Arc::clone(&self.original);
+            }
+            return Arc::new(edit::orient(&self.original, orientation));
+        } else {
+            edit::crop(&self.frame, self.edits.crop)
+        };
+        Arc::new(edit::orient(&cropped, orientation))
+    }
+}
+
+/// A crop edit in progress on a captured item.
+#[derive(Debug, Clone)]
+pub struct PostCrop {
+    pub id: u64,
+    /// The item's frame with the item's orientation, as the canvas shows it.
+    pub frame: Arc<ScanImage>,
+    pub orientation: Orientation,
+    /// The crop being edited, in unoriented frame pixels.
+    pub draft: PixelRect,
+    /// Changes with `frame`, for texture caching.
+    pub revision: u64,
+}
+
+impl PostCrop {
+    /// The draft as the canvas shows it, in `frame` pixels.
+    pub fn shown_draft(&self) -> PixelRect {
+        let (w, h) = self.orientation.size(self.frame.width, self.frame.height);
+        self.orientation.map_rect(self.draft, w, h)
+    }
 }
 
 /// Whether the export settings match a saved profile.
@@ -219,14 +293,19 @@ pub struct Workspace {
     /// Adjustments for the Preview view; new captures start from them.
     pub preview_adjust: Adjustments,
     pub preview_adjust_revision: u64,
+    /// The crop edit open on a captured item.
+    pub post_crop: Option<PostCrop>,
 
     next_revision: u64,
     next_capture: u64,
     export_results: Option<Receiver<ExportMessage>>,
     /// The crop set of the running Scan, when its output needs extraction.
     scan_crops: Option<CropSet>,
-    extraction: Option<Receiver<Result<Vec<ScanImage>, extract::ExtractError>>>,
+    extraction: Option<Receiver<Result<Extracted, extract::ExtractError>>>,
 }
+
+/// Images cut from one pass, each with the frame a later crop can reach.
+type Extracted = Vec<(ScanImage, Option<(Arc<ScanImage>, PixelRect)>)>;
 
 impl Workspace {
     /// Creates the workspace and starts discovery.
@@ -268,6 +347,7 @@ impl Workspace {
             applied_profile: None,
             preview_adjust: Adjustments::default(),
             preview_adjust_revision: 0,
+            post_crop: None,
             next_revision: 0,
             next_capture: 0,
             export_results: None,
@@ -762,6 +842,7 @@ impl Workspace {
         if self.session.is_empty() {
             self.view = View::Preview;
         }
+        self.check_post_crop();
     }
 
     /// Selects the capture `delta` places from the selected one.
@@ -783,6 +864,7 @@ impl Workspace {
         self.selected = None;
         self.view = View::Preview;
         self.notice = None;
+        self.post_crop = None;
     }
 
     // ----- calibration --------------------------------------------------------
@@ -827,6 +909,159 @@ impl Workspace {
         Notice {
             level: NoticeLevel::Info,
             text: format!("Calibrated{what}."),
+        }
+    }
+
+    // ----- item edits ---------------------------------------------------------
+
+    /// Items can be edited except while an export reads them.
+    pub fn can_edit_items(&self) -> bool {
+        self.export_results.is_none()
+    }
+
+    fn update_edits(&mut self, id: u64, change: impl FnOnce(&Capture) -> Edits) -> bool {
+        if !self.can_edit_items() {
+            return false;
+        }
+        let Some(capture) = self.session.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        let edits = change(capture);
+        if edits == capture.edits {
+            return false;
+        }
+        capture.edits = edits;
+        capture.image = capture.render();
+        capture.revision += 1;
+        capture.exported = false;
+        self.sync_post_crop();
+        true
+    }
+
+    /// Turns the item a quarter turn: `[` turns left, `]` turns right.
+    pub fn rotate_item(&mut self, id: u64, clockwise: bool) -> bool {
+        self.update_edits(id, |c| Edits {
+            orientation: c.edits.orientation.rotated(clockwise),
+            ..c.edits
+        })
+    }
+
+    /// Mirrors the item as shown, left to right or top to bottom.
+    pub fn flip_item(&mut self, id: u64, horizontal: bool) -> bool {
+        self.update_edits(id, |c| {
+            let o = c.edits.orientation;
+            Edits {
+                orientation: if horizontal {
+                    o.flipped_horizontally()
+                } else {
+                    o.flipped_vertically()
+                },
+                ..c.edits
+            }
+        })
+    }
+
+    /// Sets the item's crop, in its frame's pixels.
+    pub fn crop_item(&mut self, id: u64, rect: PixelRect) -> bool {
+        self.update_edits(id, |c| Edits {
+            crop: rect.clamp_to(c.frame.width, c.frame.height),
+            ..c.edits
+        })
+    }
+
+    /// Returns the item to what was captured. Colour is kept.
+    pub fn reset_item_edits(&mut self, id: u64) -> bool {
+        self.update_edits(id, |c| Edits {
+            crop: c.origin,
+            orientation: Orientation::default(),
+        })
+    }
+
+    /// Opens a crop edit on the selected item.
+    pub fn begin_post_crop(&mut self) -> bool {
+        if self.view != View::Captured || !self.can_edit_items() {
+            return false;
+        }
+        let Some(capture) = self.selected_capture() else {
+            return false;
+        };
+        let (id, draft) = (capture.id, capture.edits.crop);
+        self.post_crop = None;
+        self.sync_post_crop_for(id, draft);
+        self.post_crop.is_some()
+    }
+
+    /// Re-renders the open crop edit's frame after the item changed.
+    fn sync_post_crop(&mut self) {
+        if let Some(post) = &self.post_crop {
+            let (id, draft) = (post.id, post.draft);
+            self.sync_post_crop_for(id, draft);
+        }
+    }
+
+    fn sync_post_crop_for(&mut self, id: u64, draft: PixelRect) {
+        let Some(capture) = self.session.iter().find(|c| c.id == id) else {
+            self.post_crop = None;
+            return;
+        };
+        let orientation = capture.edits.orientation;
+        if let Some(post) = &mut self.post_crop
+            && post.id == id
+            && post.orientation == orientation
+        {
+            post.draft = draft;
+            return;
+        }
+        self.next_revision += 1;
+        self.post_crop = Some(PostCrop {
+            id,
+            frame: Arc::new(edit::orient(&capture.frame, orientation)),
+            orientation,
+            draft,
+            revision: self.next_revision,
+        });
+    }
+
+    /// Moves the draft crop, given as the canvas shows it.
+    pub fn set_post_crop_draft(&mut self, shown: PixelRect) {
+        if let Some(post) = &mut self.post_crop {
+            let (fw, fh) = (post.frame.width, post.frame.height);
+            // Quarter turns only swap the sides, so this is the unoriented size.
+            let (w, h) = post.orientation.size(fw, fh);
+            post.draft = post
+                .orientation
+                .unmap_rect(shown.clamp_to(fw, fh), w, h)
+                .clamp_to(w, h);
+        }
+    }
+
+    /// Puts the draft back on the item's captured crop.
+    pub fn reset_post_crop_draft(&mut self) {
+        if let Some(post) = &mut self.post_crop
+            && let Some(capture) = self.session.iter().find(|c| c.id == post.id)
+        {
+            post.draft = capture.origin;
+        }
+    }
+
+    /// Applies the draft crop and closes the crop edit.
+    pub fn apply_post_crop(&mut self) {
+        if let Some(post) = self.post_crop.take() {
+            self.crop_item(post.id, post.draft);
+        }
+    }
+
+    pub fn cancel_post_crop(&mut self) {
+        self.post_crop = None;
+    }
+
+    /// Closes a crop edit whose item is no longer shown.
+    fn check_post_crop(&mut self) {
+        let shown = self.view == View::Captured && self.selected.is_some();
+        if let Some(post) = &self.post_crop
+            && (!shown || self.selected != Some(post.id) || !self.can_edit_items())
+        {
+            self.post_crop = None;
         }
     }
 
@@ -1022,6 +1257,7 @@ impl Workspace {
             });
         }
         self.poll_extraction();
+        self.check_post_crop();
         while let Some(rx) = &self.export_results
             && let Ok(message) = rx.try_recv()
         {
@@ -1157,7 +1393,7 @@ impl Workspace {
                             self.start_extraction(image, crops);
                             return;
                         }
-                        self.push_capture(image);
+                        self.push_capture(image, None);
                     }
                 }
             }
@@ -1204,15 +1440,11 @@ impl Workspace {
         }
     }
 
-    fn push_capture(&mut self, image: Arc<ScanImage>) {
+    fn push_capture(&mut self, image: Arc<ScanImage>, frame: Option<(Arc<ScanImage>, PixelRect)>) {
         self.next_capture += 1;
         self.session.push(Capture {
-            id: self.next_capture,
-            image,
             adjust: self.preview_adjust,
-            revision: 0,
-            saved_to: None,
-            exported: false,
+            ..Capture::new(self.next_capture, image, frame)
         });
         self.selected = Some(self.next_capture);
         self.view = View::Captured;
@@ -1223,7 +1455,7 @@ impl Workspace {
         let (tx, rx) = mpsc::channel();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let result = extract::extract(&raster, &crops);
+            let result = extract_with_frames(&raster, &crops);
             drop(raster);
             let _ = tx.send(result);
             if let Some(waker) = waker {
@@ -1246,8 +1478,8 @@ impl Workspace {
         let scanner_done = self.job.as_ref().is_some_and(|j| j.job.is_none());
         match result {
             Ok(images) => {
-                for image in images {
-                    self.push_capture(Arc::new(image));
+                for (image, frame) in images {
+                    self.push_capture(Arc::new(image), frame);
                 }
             }
             Err(error) => {
@@ -1283,6 +1515,43 @@ impl Workspace {
             text: format!("{context}: {error}."),
         });
     }
+}
+
+/// Extracts every output of `crops`. With sub-crops, also extracts the
+/// whole main crop once, so each item can later be re-cropped inside it.
+fn extract_with_frames(
+    raster: &ScanImage,
+    crops: &CropSet,
+) -> Result<Extracted, extract::ExtractError> {
+    let images = extract::extract(raster, crops)?;
+    let frame = if crops.subs.is_empty() {
+        None
+    } else {
+        let mut main = crops.clone();
+        main.subs.clear();
+        extract::extract(raster, &main)
+            .ok()
+            .and_then(|mut v| v.pop())
+            .map(Arc::new)
+    };
+    let px_per_mm = raster.dpi / 25.4;
+    Ok(images
+        .into_iter()
+        .zip(crops.outputs())
+        .map(|(image, local)| {
+            let framed = frame.as_ref().map(|frame| {
+                let origin = PixelRect {
+                    x: (local.x * px_per_mm).round().max(0.0) as u32,
+                    y: (local.y * px_per_mm).round().max(0.0) as u32,
+                    width: image.width,
+                    height: image.height,
+                }
+                .clamp_to(frame.width, frame.height);
+                (Arc::clone(frame), origin)
+            });
+            (image, framed)
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1941,6 +2210,182 @@ mod tests {
         pump(&mut ws, |ws| !ws.is_busy());
         assert_eq!(ws.unexported_count(), 0, "{:?}", ws.notice);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ----- item edits ----------------------------------------------------------
+
+    fn same_samples(a: &ScanImage, b: &ScanImage) -> bool {
+        (a.width, a.height, &a.samples) == (b.width, b.height, &b.samples)
+    }
+
+    #[test]
+    fn item_edits_rotate_flip_and_reset_keep_the_original() {
+        let (mut ws, _control) = with_captures(1);
+        let id = ws.session[0].id;
+        let original = Arc::clone(&ws.session[0].original);
+        ws.session[0].exported = true;
+        let (w, h) = (original.width, original.height);
+
+        assert!(ws.rotate_item(id, true));
+        let c = &ws.session[0];
+        assert_eq!((c.image.width, c.image.height), (h, w));
+        assert!(c.is_edited() && !c.exported && c.revision == 1);
+        assert!(Arc::ptr_eq(&c.original, &original), "the original is kept");
+
+        // Right then left, and two flips, are no change.
+        assert!(ws.rotate_item(id, false));
+        assert!(ws.flip_item(id, true));
+        assert!(ws.flip_item(id, true));
+        assert!(!ws.session[0].is_edited());
+        assert!(Arc::ptr_eq(&ws.session[0].image, &original));
+
+        assert!(ws.flip_item(id, false));
+        let flipped = edit::orient(&original, Orientation::default().flipped_vertically());
+        assert!(same_samples(&ws.session[0].image, &flipped));
+        assert!(ws.reset_item_edits(id));
+        assert!(!ws.reset_item_edits(id), "nothing left to reset");
+        assert!(Arc::ptr_eq(&ws.session[0].image, &original));
+    }
+
+    #[test]
+    fn post_crop_of_a_full_scan_reaches_the_whole_scan() {
+        let (mut ws, _control) = with_captures(1);
+        let c = &ws.session[0];
+        assert!(
+            Arc::ptr_eq(&c.frame, &c.original),
+            "a plain scan is its own frame"
+        );
+        let (w, h) = (c.original.width, c.original.height);
+        assert_eq!(c.origin, PixelRect::full(w, h));
+
+        // Only the shown item can be cropped.
+        ws.view = View::Preview;
+        assert!(!ws.begin_post_crop());
+        ws.view = View::Captured;
+        assert!(ws.begin_post_crop());
+        let inner = PixelRect {
+            x: 10,
+            y: 20,
+            width: w / 2,
+            height: h / 3,
+        };
+        ws.set_post_crop_draft(inner);
+        ws.apply_post_crop();
+        assert!(ws.post_crop.is_none());
+        let c = &ws.session[0];
+        assert_eq!(c.edits.crop, inner);
+        assert!(same_samples(&c.image, &edit::crop(&c.original, inner)));
+
+        // Back out to the whole scan again.
+        assert!(ws.begin_post_crop());
+        ws.set_post_crop_draft(PixelRect::full(w, h));
+        ws.apply_post_crop();
+        assert!(!ws.session[0].is_edited());
+    }
+
+    #[test]
+    fn post_crop_draft_follows_the_items_orientation() {
+        let (mut ws, _control) = with_captures(1);
+        let id = ws.session[0].id;
+        let (w, h) = (ws.session[0].original.width, ws.session[0].original.height);
+        ws.rotate_item(id, true);
+        assert!(ws.begin_post_crop());
+        let post = ws.post_crop.as_ref().unwrap();
+        assert_eq!(
+            (post.frame.width, post.frame.height),
+            (h, w),
+            "shown turned"
+        );
+        // The top-left 5 × 7 of what is shown.
+        let shown = PixelRect {
+            x: 0,
+            y: 0,
+            width: 5,
+            height: 7,
+        };
+        ws.set_post_crop_draft(shown);
+        assert_eq!(ws.post_crop.as_ref().unwrap().shown_draft(), shown);
+        ws.apply_post_crop();
+        let c = &ws.session[0];
+        assert_eq!((c.image.width, c.image.height), (5, 7));
+        let expected = edit::crop(&edit::orient(&c.original, c.edits.orientation), shown);
+        assert!(same_samples(&c.image, &expected));
+
+        // Rotating with the crop open keeps the draft on the same pixels.
+        assert!(ws.begin_post_crop());
+        let draft = ws.post_crop.as_ref().unwrap().draft;
+        ws.rotate_item(id, false);
+        let post = ws.post_crop.as_ref().expect("still open");
+        assert_eq!(post.draft, draft);
+        assert_eq!((post.frame.width, post.frame.height), (w, h));
+        // Leaving the item closes the crop edit.
+        ws.view = View::Preview;
+        ws.poll();
+        assert!(ws.post_crop.is_none());
+    }
+
+    #[test]
+    fn sub_crop_items_can_be_recropped_inside_the_main_crop() {
+        let (mut ws, _control) = opened();
+        film_preview(&mut ws);
+        ws.set_crop(Area {
+            x: 2.0,
+            y: 10.0,
+            width: 30.0,
+            height: 120.0,
+        });
+        let first = Area {
+            x: 2.0,
+            y: 4.0,
+            width: 24.0,
+            height: 30.0,
+        };
+        ws.add_sub_crop(first);
+        ws.add_sub_crop(Area {
+            x: 2.0,
+            y: 60.0,
+            width: 24.0,
+            height: 30.0,
+        });
+        assert!(ws.request_scan());
+        pump(&mut ws, |ws| !ws.is_busy());
+        assert_eq!(ws.session.len(), 2, "{:?}", ws.notice);
+
+        let (a, b) = (&ws.session[0], &ws.session[1]);
+        assert!(Arc::ptr_eq(&a.frame, &b.frame), "one frame per pass");
+        let dpi = a.original.dpi;
+        let px = |mm: f64| (mm / 25.4 * dpi).round() as u32;
+        assert_eq!((a.frame.width, a.frame.height), (px(30.0), px(120.0)));
+        assert_eq!((a.origin.x, a.origin.y), (px(first.x), px(first.y)));
+        // The captured crop is the same pixels as its place in the frame.
+        assert!(same_samples(&a.original, &edit::crop(&a.frame, a.origin)));
+
+        // Grow the first item to the whole main crop.
+        let id = a.id;
+        ws.select_capture(id);
+        assert!(ws.begin_post_crop());
+        let full = PixelRect::full(px(30.0), px(120.0));
+        ws.set_post_crop_draft(full);
+        ws.apply_post_crop();
+        let a = &ws.session[0];
+        assert_eq!((a.image.width, a.image.height), (full.width, full.height));
+        assert!(ws.reset_item_edits(id));
+        assert!(Arc::ptr_eq(&ws.session[0].image, &ws.session[0].original));
+    }
+
+    #[test]
+    fn item_edits_wait_for_a_running_export() {
+        let (mut ws, _control) = with_captures(1);
+        let id = ws.session[0].id;
+        ws.base_folder = scratch("edits-during-export");
+        assert!(ws.request_export());
+        assert!(!ws.can_edit_items());
+        assert!(!ws.rotate_item(id, true));
+        assert!(!ws.begin_post_crop());
+        pump(&mut ws, |ws| !ws.is_busy());
+        assert!(ws.session[0].exported);
+        assert!(ws.rotate_item(id, true));
+        assert!(!ws.session[0].exported, "an edit needs exporting again");
     }
 
     // ----- calibration ---------------------------------------------------------

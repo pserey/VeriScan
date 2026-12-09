@@ -14,8 +14,9 @@ use super::display::{DISPLAY_MAX_SIDE, THUMBNAIL_MAX_SIDE, adjusted_image};
 use super::theme::{self, tokens};
 use crate::crop::{self, HANDLE_HIT, Handle, Viewport};
 use crate::crop_set::{CropSet, Selected};
+use crate::edit::PixelRect;
 use crate::scanner::{Area, ScanImage};
-use crate::workspace::{Capture, CropTool, LiveImage, View, Workspace};
+use crate::workspace::{Capture, CropTool, LiveImage, PostCrop, View, Workspace};
 
 /// GPU textures for the preview and captures, rebuilt only when the image
 /// or its adjustments change.
@@ -25,6 +26,8 @@ pub struct Textures {
     live: Option<(u64, TextureHandle)>,
     captures: HashMap<u64, (u64, TextureHandle)>,
     thumbnails: HashMap<u64, (u64, TextureHandle)>,
+    /// The frame of an item being cropped, keyed by frame and colour revision.
+    post_crop: Option<((u64, u64), TextureHandle)>,
 }
 
 fn max_side(ctx: &egui::Context) -> usize {
@@ -82,6 +85,24 @@ impl Textures {
         self.preview.as_ref().map(|(_, t)| t.clone())
     }
 
+    fn post_crop(
+        &mut self,
+        ctx: &egui::Context,
+        post: &PostCrop,
+        capture: &Capture,
+    ) -> TextureHandle {
+        let key = (post.revision, capture.revision);
+        match &self.post_crop {
+            Some((k, texture)) if *k == key => texture.clone(),
+            _ => {
+                let image = adjusted_image(&post.frame, max_side(ctx), &capture.adjust);
+                let texture = ctx.load_texture("post-crop", image, TextureOptions::LINEAR);
+                self.post_crop = Some((key, texture.clone()));
+                texture
+            }
+        }
+    }
+
     fn capture(&mut self, ctx: &egui::Context, capture: &Capture) -> TextureHandle {
         let side = max_side(ctx);
         cached(&mut self.captures, ctx, "capture", capture, side)
@@ -118,6 +139,10 @@ enum DragKind {
     MoveSub(u64),
     ResizeSub(u64, Handle),
     Rotate,
+    /// Crop edits on a captured item, from the draft as shown, in mm.
+    ItemMove(Area),
+    ItemResize(Handle, Area),
+    ItemDraw,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +163,8 @@ pub struct CanvasState {
     /// The rectangle being drawn, in source mm corners.
     draft: Option<[(f64, f64); 4]>,
     view: Option<View>,
+    /// The item whose crop is open, to refit when it opens or closes.
+    post_crop: Option<u64>,
     viewport: Option<Viewport>,
 }
 
@@ -165,7 +192,10 @@ fn view_frame(ws: &Workspace) -> Option<(Area, f64)> {
             Some((bounds, dpi))
         }
         View::Captured => {
-            let image = &ws.selected_capture()?.image;
+            let image = match &ws.post_crop {
+                Some(post) => &post.frame,
+                None => &ws.selected_capture()?.image,
+            };
             Some((pixel_area(image), image.dpi))
         }
     }
@@ -182,10 +212,15 @@ fn pixel_area(image: &ScanImage) -> Area {
 }
 
 pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mut CanvasState) {
-    if state.view != Some(ws.view) {
+    let post_crop = ws.post_crop.as_ref().map(|p| p.id);
+    if state.view != Some(ws.view) || state.post_crop != post_crop {
         state.fit();
         state.drag = None;
         state.view = Some(ws.view);
+        state.post_crop = post_crop;
+    }
+    if post_crop.is_none() {
+        textures.post_crop = None;
     }
     toolbar(ui, ws, state);
     let rect = ui.available_rect_before_wrap();
@@ -247,7 +282,11 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
     ));
     let texture = match ws.view {
         View::Preview => textures.preview(ui.ctx(), ws),
-        View::Captured => ws.selected_capture().map(|c| textures.capture(ui.ctx(), c)),
+        View::Captured => match (&ws.post_crop, ws.selected_capture()) {
+            (Some(post), Some(c)) => Some(textures.post_crop(ui.ctx(), post, c)),
+            (None, Some(c)) => Some(textures.capture(ui.ctx(), c)),
+            _ => None,
+        },
     };
     match &texture {
         Some(texture) => {
@@ -274,6 +313,8 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
         if ws.preview.is_none() {
             empty_state(ui, ws, rect);
         }
+    } else if ws.view == View::Captured && ws.post_crop.is_some() {
+        post_crop_interaction(ui, ws, state, &view, &response);
     } else if ws.view == View::Captured
         && let Some(capture) = ws.selected_capture()
     {
@@ -369,6 +410,10 @@ fn toolbar(ui: &mut Ui, ws: &mut Workspace, state: &mut CanvasState) {
                 if captured.clicked() {
                     ws.view = View::Captured;
                 }
+                if live.is_none() && view == View::Captured {
+                    ui.separator();
+                    item_tools(ui, ws);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let frame = if live.is_none() { view_frame(ws) } else { None };
                     let actual =
@@ -397,6 +442,224 @@ fn toolbar(ui: &mut Ui, ws: &mut Workspace, state: &mut CanvasState) {
                 });
             });
         });
+}
+
+/// Rotate and crop the shown item, or finish its crop edit.
+fn item_tools(ui: &mut Ui, ws: &mut Workspace) {
+    let Some(id) = ws.selected_capture().map(|c| c.id) else {
+        return;
+    };
+    let enabled = ws.can_edit_items();
+    if ws.post_crop.is_some() {
+        // The canvas caption names the keys: Enter applies, Esc cancels.
+        if ui.button("Apply crop").clicked() {
+            ws.apply_post_crop();
+        }
+        if ui.button("Cancel").clicked() {
+            ws.cancel_post_crop();
+        }
+        if ui
+            .button("Reset")
+            .on_hover_text("Back to the captured crop")
+            .clicked()
+        {
+            ws.reset_post_crop_draft();
+        }
+        return;
+    }
+    if ui
+        .add_enabled(enabled, egui::Button::new("Crop…"))
+        .on_hover_text("Crop inside the main crop, or inside the whole scan")
+        .clicked()
+    {
+        ws.begin_post_crop();
+    }
+    if ui
+        .add_enabled(enabled, egui::Button::new("Rotate left"))
+        .on_hover_text("[")
+        .clicked()
+    {
+        ws.rotate_item(id, false);
+    }
+    if ui
+        .add_enabled(enabled, egui::Button::new("Rotate right"))
+        .on_hover_text("]")
+        .clicked()
+    {
+        ws.rotate_item(id, true);
+    }
+}
+
+/// Pixels of the shown frame to mm on the canvas, and back.
+fn px_to_mm(rect: PixelRect, dpi: f64) -> Area {
+    let mm = 25.4 / if dpi > 0.0 { dpi } else { 25.4 };
+    Area {
+        x: f64::from(rect.x) * mm,
+        y: f64::from(rect.y) * mm,
+        width: f64::from(rect.width) * mm,
+        height: f64::from(rect.height) * mm,
+    }
+}
+
+fn mm_to_px(area: Area, dpi: f64) -> PixelRect {
+    let px = if dpi > 0.0 { dpi } else { 25.4 } / 25.4;
+    let edge = |mm: f64| (mm * px).round().max(0.0) as u32;
+    let (x0, y0) = (edge(area.x), edge(area.y));
+    let (x1, y1) = (edge(area.x + area.width), edge(area.y + area.height));
+    PixelRect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(1),
+        height: (y1 - y0).max(1),
+    }
+}
+
+/// Moving, resizing, or redrawing the crop of a captured item inside its
+/// frame. Enter applies; Escape cancels.
+fn post_crop_interaction(
+    ui: &mut Ui,
+    ws: &mut Workspace,
+    state: &mut CanvasState,
+    view: &Viewport,
+    response: &egui::Response,
+) {
+    let Some(post) = ws.post_crop.clone() else {
+        return;
+    };
+    let dpi = post.frame.dpi;
+    let bounds = pixel_area(&post.frame);
+    let area = px_to_mm(post.shown_draft(), dpi);
+    // An unrotated crop set at the origin maps mm to mm, for the handle helpers.
+    let frame = CropSet::new(bounds);
+
+    if response.clicked() || response.drag_started() {
+        response.request_focus();
+    }
+    if !ui.ctx().text_edit_focused() {
+        let (apply, cancel) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                !ws.is_busy() && i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if apply {
+            ws.apply_post_crop();
+            return;
+        }
+        if cancel {
+            ws.cancel_post_crop();
+            return;
+        }
+    }
+
+    if state.drag.is_none()
+        && let Some(pointer) = response.hover_pos()
+    {
+        let (x, y) = view.to_mm(pointer);
+        let inside =
+            x >= area.x && x <= area.x + area.width && y >= area.y && y <= area.y + area.height;
+        let icon = match handle_at(view, &frame, area, pointer) {
+            Some(handle) => cursor_for(handle),
+            None if inside => CursorIcon::Move,
+            None => CursorIcon::Crosshair,
+        };
+        ui.ctx().set_cursor_icon(icon);
+    }
+
+    let pointer = response.interact_pointer_pos().or(response.hover_pos());
+    let press_origin = ui.input(|i| i.pointer.press_origin());
+    if response.drag_started()
+        && let Some(press) = press_origin.or(pointer)
+    {
+        let start_mm = view.to_mm(press);
+        let secondary = ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
+        let inside = |(x, y): (f64, f64), a: Area| {
+            x >= a.x && x <= a.x + a.width && y >= a.y && y <= a.y + a.height
+        };
+        let kind = if secondary {
+            Some(DragKind::Pan)
+        } else if let Some(handle) = handle_at(view, &frame, area, press) {
+            Some(DragKind::ItemResize(handle, area))
+        } else if inside(start_mm, area) {
+            Some(DragKind::ItemMove(area))
+        } else {
+            inside(start_mm, bounds).then_some(DragKind::ItemDraw)
+        };
+        state.drag = kind.map(|kind| Drag {
+            kind,
+            start: None,
+            start_mm,
+        });
+    }
+
+    if response.dragged()
+        && let (Some(drag), Some(pointer)) = (state.drag.clone(), pointer)
+    {
+        let now = view.to_mm(pointer);
+        let (dx, dy) = (now.0 - drag.start_mm.0, now.1 - drag.start_mm.1);
+        let next = match drag.kind {
+            DragKind::Pan => {
+                state.zoom = Some(view.zoom);
+                state.pan = view.pan + response.drag_delta();
+                None
+            }
+            DragKind::ItemMove(start) => Some(crop::move_by(start, dx, dy, bounds)),
+            DragKind::ItemResize(handle, start) => {
+                Some(crop::resize(start, handle, dx, dy, bounds))
+            }
+            DragKind::ItemDraw => {
+                let rect = local_rect(drag.start_mm, now);
+                (rect.width > 0.0 && rect.height > 0.0).then(|| crop::clamp(rect, bounds))
+            }
+            _ => None,
+        };
+        if let Some(next) = next {
+            ws.set_post_crop_draft(mm_to_px(next, dpi));
+        }
+    }
+    if response.drag_stopped() {
+        state.drag = None;
+    }
+
+    // Shade outside the crop, then outline it with handles.
+    let Some(post) = &ws.post_crop else { return };
+    let area = px_to_mm(post.shown_draft(), dpi);
+    let painter = ui.painter_at(view.canvas);
+    let image = view.area_rect(bounds);
+    let crop_rect = view.area_rect(area);
+    let shade = Color32::from_black_alpha(150);
+    for r in [
+        Rect::from_min_max(image.min, egui::pos2(image.max.x, crop_rect.min.y)),
+        Rect::from_min_max(egui::pos2(image.min.x, crop_rect.max.y), image.max),
+        Rect::from_min_max(
+            egui::pos2(image.min.x, crop_rect.min.y),
+            egui::pos2(crop_rect.min.x, crop_rect.max.y),
+        ),
+        Rect::from_min_max(
+            egui::pos2(crop_rect.max.x, crop_rect.min.y),
+            egui::pos2(image.max.x, crop_rect.max.y),
+        ),
+    ] {
+        painter.rect_filled(r, 0.0, shade);
+    }
+    painter.rect_stroke(
+        crop_rect,
+        0.0,
+        Stroke::new(1.5, tokens().accent),
+        StrokeKind::Middle,
+    );
+    paint_handles(&painter, view, &frame, area);
+
+    let shown = post.shown_draft();
+    let caption = format!(
+        "Crop · {} × {} px · Enter applies, Esc cancels",
+        shown.width, shown.height
+    );
+    let galley = painter.layout_no_wrap(caption, theme::small(), tokens().text);
+    let pos = view.canvas.left_top() + Vec2::new(12.0, 10.0);
+    let bg = Rect::from_min_size(pos, galley.size()).expand2(Vec2::new(6.0, 3.0));
+    painter.rect_filled(bg, 3.0, tokens().window.gamma_multiply(0.9));
+    painter.galley(pos, galley, tokens().text);
 }
 
 fn empty_state(ui: &mut Ui, ws: &mut Workspace, rect: Rect) {
@@ -708,6 +971,7 @@ fn crop_interaction(
                     edit(ws, &|c| c.rotate_to(angle, bounds));
                 }
             }
+            DragKind::ItemMove(_) | DragKind::ItemResize(..) | DragKind::ItemDraw => {}
         }
     }
 
