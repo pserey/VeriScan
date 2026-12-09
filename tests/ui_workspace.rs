@@ -902,7 +902,10 @@ fn shift_selected_items_rotate_and_flip_together() {
     h.step();
     h.step();
     assert_eq!(h.state().workspace().selected_ids().len(), 2);
-    assert!(h.query_by_label_contains("2 selected").is_some());
+    assert!(
+        h.query_by_label("Session").is_some(),
+        "the heading stays the same"
+    );
 
     // `]` turns both selected items; item 3 is untouched.
     h.key_press(Key::CloseBracket);

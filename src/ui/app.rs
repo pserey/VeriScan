@@ -367,13 +367,7 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
     let mut request = None;
     let mut focus_next: Option<u64> = None;
     ui.horizontal(|ui| {
-        let count = ws.selected_ids().len();
-        let heading = if count > 1 && ws.view == View::Captured {
-            format!("Session · {count} selected")
-        } else {
-            "Session".to_owned()
-        };
-        ui.label(RichText::new(heading).color(t.muted_text));
+        ui.label(RichText::new("Session").color(t.muted_text));
         // Controls stay on the right, away from Preview, Scan, and Export.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let idle = !ws.is_busy();
