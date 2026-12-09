@@ -5,14 +5,16 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui};
 
-use super::components::{AdjustEvent, adjustment_slider, hint, invalid, option_row, section};
+use super::components::{
+    AdjustEvent, ButtonState, action_button, adjustment_slider, hint, invalid, option_row, section,
+};
 use super::theme::{GAP, tokens};
 use crate::color::Setting;
 use crate::crop::{Field, Preset};
 use crate::crop_set::Selected;
 use crate::export;
 use crate::scanner::{PreviewDpi, Resolutions, auto_preview_dpi};
-use crate::workspace::{CropTool, ProfileState, View, Workspace};
+use crate::workspace::{Action, CropTool, ProfileState, View, Workspace};
 
 /// Stable pane identifiers, in inspector order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -272,6 +274,27 @@ fn input_pane(ui: &mut Ui, ws: &mut Workspace) {
             );
         }
     });
+
+    // Only drivers with an active `calibrate` button can calibrate on request.
+    if ws.calibration_supported() {
+        section(ui, "Calibration", |ui| {
+            let button = if ws.job.as_ref().map(|j| j.action) == Some(Action::Calibrate) {
+                ButtonState::Busy
+            } else if ws.can_calibrate() {
+                ButtonState::Ready
+            } else {
+                ButtonState::Disabled
+            };
+            if action_button(ui, "Calibrate", false, button).clicked() {
+                ws.request_calibrate();
+            }
+            hint(
+                ui,
+                "Runs the driver's calibration now, for the current source and resolution. \
+                 Drivers that cache calibration can then skip it at the next scan.",
+            );
+        });
+    }
 }
 
 fn crop_pane(ui: &mut Ui, ws: &mut Workspace) {

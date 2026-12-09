@@ -43,6 +43,7 @@ pub enum Action {
     Preview,
     Scan,
     Export,
+    Calibrate,
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +74,8 @@ impl JobStatus {
     }
 
     pub fn can_cancel(&self) -> bool {
-        self.job.is_some() && !self.cancelling
+        // A calibration press cannot be interrupted.
+        self.job.is_some() && !self.cancelling && self.action != Action::Calibrate
     }
 }
 
@@ -615,7 +617,7 @@ impl Workspace {
     pub fn cancel(&mut self) {
         if let Some(status) = &mut self.job
             && let Some(job) = status.job
-            && !status.cancelling
+            && status.can_cancel()
         {
             status.cancelling = true;
             status.phase = StatusPhase::Device(Phase::Cancelling);
@@ -781,6 +783,51 @@ impl Workspace {
         self.selected = None;
         self.view = View::Preview;
         self.notice = None;
+    }
+
+    // ----- calibration --------------------------------------------------------
+
+    /// Whether the open scanner's driver can calibrate without a scan.
+    pub fn calibration_supported(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|d| d.capabilities.calibrate)
+    }
+
+    pub fn can_calibrate(&self) -> bool {
+        self.can_change_input() && self.calibration_supported()
+    }
+
+    /// Calibrates for the current source, mode, and resolution.
+    pub fn request_calibrate(&mut self) -> bool {
+        if !self.can_calibrate() {
+            return false;
+        }
+        let job = self.scanner.calibrate();
+        self.job = Some(JobStatus::new(
+            Action::Calibrate,
+            Some(job),
+            StatusPhase::Device(Phase::Calibrating),
+        ));
+        self.notice = None;
+        true
+    }
+
+    fn calibrated_notice(&self) -> Notice {
+        let settings = self.device.as_ref().map(|d| &d.settings);
+        let what = match (
+            settings.and_then(|s| s.source.as_deref()),
+            settings.and_then(|s| s.resolution),
+        ) {
+            (Some(source), Some(dpi)) => format!(" for {source} at {dpi:.0} dpi"),
+            (None, Some(dpi)) => format!(" at {dpi:.0} dpi"),
+            (Some(source), None) => format!(" for {source}"),
+            (None, None) => String::new(),
+        };
+        Notice {
+            level: NoticeLevel::Info,
+            text: format!("Calibrated{what}."),
+        }
     }
 
     // ----- colour -------------------------------------------------------------
@@ -963,7 +1010,9 @@ impl Workspace {
             let view = match status.action {
                 Action::Preview => View::Preview,
                 Action::Scan => View::Captured,
-                Action::Export => unreachable!("exports have no scanner job"),
+                Action::Export | Action::Calibrate => {
+                    unreachable!("only previews and scans stream images")
+                }
             };
             self.next_revision += 1;
             self.live_image = Some(LiveImage {
@@ -1127,15 +1176,21 @@ impl Workspace {
                     status.progress = Progress::Indeterminate;
                     return;
                 }
-                self.job = None;
+                let action = self.job.take().map(|j| j.action);
                 self.live_image = None;
                 match outcome {
+                    JobOutcome::Completed if action == Some(Action::Calibrate) => {
+                        self.notice = Some(self.calibrated_notice());
+                    }
                     JobOutcome::Completed => {}
                     JobOutcome::Cancelled => {
                         self.notice = Some(Notice {
                             level: NoticeLevel::Info,
                             text: "Cancelled. Earlier previews and captures are unchanged.".into(),
                         });
+                    }
+                    JobOutcome::Failed(error) if action == Some(Action::Calibrate) => {
+                        self.error("Calibration failed", &error)
                     }
                     JobOutcome::Failed(error) => self.error("The scan failed", &error),
                 }
@@ -1886,5 +1941,53 @@ mod tests {
         pump(&mut ws, |ws| !ws.is_busy());
         assert_eq!(ws.unexported_count(), 0, "{:?}", ws.notice);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ----- calibration ---------------------------------------------------------
+
+    #[test]
+    fn calibrate_is_hidden_when_the_driver_has_no_calibrate_button() {
+        let (mut ws, control) = opened();
+        assert!(!ws.calibration_supported());
+        assert!(!ws.request_calibrate());
+        assert!(ws.job.is_none());
+        assert_eq!(control.calibrations(), 0);
+    }
+
+    #[test]
+    fn calibrate_runs_as_an_uncancellable_device_job() {
+        let device = SimDevice {
+            calibrate: true,
+            ..SimDevice::flatbed_with_transparency("sim")
+        };
+        let (backend, control) = SimBackend::new(vec![device]);
+        let scanner = Scanner::spawn(move || Ok(backend), None);
+        let mut ws = Workspace::new(scanner, Prefs::default(), None, None);
+        pump(&mut ws, |ws| !ws.discovering);
+        ws.select_device("sim");
+        pump(&mut ws, |ws| ws.device.is_some());
+        assert!(ws.calibration_supported());
+
+        control.behaviour().calibrate_delay = Duration::from_millis(150);
+        assert!(ws.request_calibrate());
+        let status = ws.job.clone().expect("busy at once");
+        assert_eq!(status.action, Action::Calibrate);
+        assert_eq!(status.phase, StatusPhase::Device(Phase::Calibrating));
+        assert!(!status.can_cancel());
+        assert!(!ws.can_change_input() && !ws.request_scan() && !ws.request_calibrate());
+        ws.cancel();
+        assert!(
+            !ws.job.as_ref().unwrap().cancelling,
+            "a press cannot be cancelled"
+        );
+        pump(&mut ws, |ws| !ws.is_busy());
+        assert_eq!(control.calibrations(), 1);
+        assert_eq!(control.acquisitions().len(), 0, "no scan to calibrate");
+        let notice = ws.notice.clone().expect("a result");
+        assert_eq!(notice.level, NoticeLevel::Info);
+        assert!(
+            notice.text.starts_with("Calibrated for Flatbed at"),
+            "{notice:?}"
+        );
     }
 }

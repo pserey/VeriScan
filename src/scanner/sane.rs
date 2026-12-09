@@ -90,6 +90,14 @@ impl Session for SaneSession<'_> {
         })
     }
 
+    fn press(&mut self, name: &str) -> Result<SetOutcome, ScanError> {
+        let info = self.device.press(name).map_err(map_error)?;
+        Ok(SetOutcome {
+            inexact: false,
+            reloaded_options: info.reload_options(),
+        })
+    }
+
     fn acquire(&mut self, observer: &mut dyn AcquireObserver) -> Result<Vec<RawFrame>, ScanError> {
         loop {
             if !observer.should_continue() {

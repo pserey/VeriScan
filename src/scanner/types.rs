@@ -296,6 +296,8 @@ pub struct Capabilities {
     pub geometry: Option<Geometry>,
     /// The backend has a `preview` flag.
     pub preview_flag: bool,
+    /// The backend can calibrate on request, without a scan.
+    pub calibrate: bool,
     /// Every option, for diagnostics and backend-specific controls.
     pub options: Vec<OptionInfo>,
 }
@@ -365,7 +367,7 @@ pub enum JobKind {
 pub enum Phase {
     Preparing,
     WarmingUp,
-    /// Reserved for backends that report calibration; SANE has no signal yet.
+    /// A requested calibration. SANE has no signal for calibration inside a scan.
     Calibrating,
     Scanning,
     Cancelling,

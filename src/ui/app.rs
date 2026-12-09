@@ -644,8 +644,10 @@ fn footer_actions(ui: &mut Ui, ws: &mut Workspace, active_pane: PaneId) {
     if action_button(ui, "Preview", preview_primary, preview).clicked() {
         ws.request_preview();
     }
+    // A calibration press cannot be cancelled, so it offers no Cancel.
     if let Some(job) = &ws.job
         && job.job.is_some()
+        && job.action != Action::Calibrate
     {
         let cancel = if job.can_cancel() {
             ButtonState::Ready

@@ -55,6 +55,6 @@ To try VeriScan without a scanner, run `./target/release/veriscan --simulated`.
 
 Install your distribution's SANE package and run `scanimage -L` as your normal user to check that it detects your scanner. See the [SANE supported devices list](https://sane-project.gitlab.io/website/sane-mfgs.html) for compatibility.
 
-Available scan settings depend on your scanner and its SANE backend. Film scanning requires a transparency source. Negatives are captured as negatives for conversion in a separate editor.
+Available scan settings depend on your scanner and its SANE backend. If the backend can calibrate without scanning, the Input pane shows **Calibrate**, so you can calibrate before a session instead of running a throwaway scan. Film scanning requires a transparency source. Negatives are captured as negatives for conversion in a separate editor.
 
 VeriScan uses the [MIT License](LICENSE).

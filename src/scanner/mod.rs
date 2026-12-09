@@ -135,6 +135,14 @@ impl Scanner {
         job
     }
 
+    /// Calibrates with the current settings, when the backend offers it
+    /// ([`Capabilities::calibrate`]). The job cannot be cancelled.
+    pub fn calibrate(&mut self) -> JobId {
+        let job = self.job();
+        self.send(Command::Calibrate { job });
+        job
+    }
+
     /// Requests cancellation. **Cancelling** is reported at once; the job
     /// finishes as cancelled when the backend returns control.
     pub fn cancel(&self, job: JobId) -> bool {

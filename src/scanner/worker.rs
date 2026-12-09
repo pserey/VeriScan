@@ -36,6 +36,10 @@ pub(crate) enum Command {
         job: JobId,
         area: Option<Area>,
     },
+    /// Presses the backend's `calibrate` button with the current settings.
+    Calibrate {
+        job: JobId,
+    },
     Shutdown,
 }
 
@@ -219,16 +223,15 @@ pub(crate) fn run<B: Backend>(backend: B, commands: Receiver<Command>, shared: A
                     s.set(&name, &value).map(|_| ())
                 })
             }
-            Command::Preview { job, dpi } => {
-                run_job(&mut session, &shared, job, JobKind::Preview, |s, obs| {
-                    preview(s, obs, dpi)
-                })
-            }
-            Command::Capture { job, area } => {
-                run_job(&mut session, &shared, job, JobKind::Capture, |s, obs| {
-                    capture(s, obs, area)
-                })
-            }
+            Command::Preview { job, dpi } => run_job(&mut session, &shared, job, |s, obs| {
+                preview(s, obs, dpi).map(|image| Some((JobKind::Preview, image)))
+            }),
+            Command::Capture { job, area } => run_job(&mut session, &shared, job, |s, obs| {
+                capture(s, obs, area).map(|image| Some((JobKind::Capture, image)))
+            }),
+            Command::Calibrate { job } => run_job(&mut session, &shared, job, |s, obs| {
+                calibrate(s, obs).map(|()| None)
+            }),
         }
     }
 }
@@ -354,12 +357,12 @@ fn set_area<S: Session>(session: &mut S, area: Area) -> Result<(), ScanError> {
 
 type JobResult = Result<ScanImage, ScanError>;
 
+/// Runs one job. `body` returns the image to deliver, if the job makes one.
 fn run_job<S: Session>(
     session: &mut Option<S>,
     shared: &Arc<Shared>,
     job: JobId,
-    kind: JobKind,
-    body: impl FnOnce(&mut S, &mut JobObserver) -> JobResult,
+    body: impl FnOnce(&mut S, &mut JobObserver) -> Result<Option<(JobKind, ScanImage)>, ScanError>,
 ) {
     if !shared.begin(job) {
         shared.finish(job, JobOutcome::Cancelled);
@@ -375,7 +378,9 @@ fn run_job<S: Session>(
     emit_state(session, shared);
     let outcome = match result {
         Ok(image) => {
-            shared.emit(Event::JobImage { job, kind, image });
+            if let Some((kind, image)) = image {
+                shared.emit(Event::JobImage { job, kind, image });
+            }
             JobOutcome::Completed
         }
         Err(_) if shared.is_cancelled(job) => JobOutcome::Cancelled,
@@ -413,6 +418,16 @@ fn capture<S: Session>(
         set_area(session, geometry.clamp(area))?;
     }
     acquire(session, observer)
+}
+
+/// Calibrates for the current source and resolution. The press blocks
+/// until the backend is done and cannot be interrupted.
+fn calibrate<S: Session>(session: &mut S, observer: &mut JobObserver) -> Result<(), ScanError> {
+    if !read_state(session).0.calibrate {
+        return Err(ScanError::Unsupported("calibration".into()));
+    }
+    observer.shared.phase(observer.job, Phase::Calibrating);
+    session.press(policy::CALIBRATE).map(|_| ())
 }
 
 /// Values changed for a preview, restored afterwards in this order.

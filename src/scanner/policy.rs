@@ -14,6 +14,9 @@ pub const TL_X: &str = "tl-x";
 pub const TL_Y: &str = "tl-y";
 pub const BR_X: &str = "br-x";
 pub const BR_Y: &str = "br-y";
+/// The well-known SANE button that calibrates without scanning
+/// (`SANE_NAME_CALIBRATE`).
+pub const CALIBRATE: &str = "calibrate";
 
 /// Pixels the Auto preview dpi aims for over the full source area.
 pub const AUTO_PREVIEW_PIXELS: f64 = 1_000_000.0;
@@ -36,6 +39,8 @@ pub fn capabilities(options: &[OptionInfo]) -> Capabilities {
         geometry: geometry(options),
         preview_flag: find(options, PREVIEW)
             .is_some_and(|o| o.kind == OptionKind::Bool && o.settable),
+        calibrate: find(options, CALIBRATE)
+            .is_some_and(|o| o.kind == OptionKind::Button && o.settable),
         options: options.to_vec(),
     }
 }

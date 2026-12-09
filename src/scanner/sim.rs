@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::backend::{
     AcquireObserver, Backend, FrameFormat, FrameParams, FrameSource, RawFrame, Session, read_frames,
 };
-use super::policy::{BR_X, BR_Y, DEPTH, MODE, PREVIEW, RESOLUTION, SOURCE, TL_X, TL_Y};
+use super::policy::{BR_X, BR_Y, CALIBRATE, DEPTH, MODE, PREVIEW, RESOLUTION, SOURCE, TL_X, TL_Y};
 use super::types::{
     Area, DeviceSummary, OptionConstraint, OptionInfo, OptionKind, OptionUnit, OptionValue,
     ScanError, SetOutcome,
@@ -30,6 +30,8 @@ pub struct SimDevice {
     pub modes: Vec<String>,
     pub depths: Vec<u32>,
     pub preview_flag: bool,
+    /// Offers an active `calibrate` button option.
+    pub calibrate: bool,
 }
 
 impl SimDevice {
@@ -54,6 +56,7 @@ impl SimDevice {
             modes: vec!["Gray".into(), "Color".into()],
             depths: vec![8, 16],
             preview_flag: true,
+            calibrate: false,
         }
     }
 }
@@ -74,6 +77,8 @@ pub struct SimBehaviour {
     pub fail_read_after: Option<usize>,
     /// Reject setting this option.
     pub reject_option: Option<String>,
+    /// Blocks inside a `calibrate` press.
+    pub calibrate_delay: Duration,
 }
 
 /// What the simulator saw at each start.
@@ -92,6 +97,7 @@ pub struct SimControl {
     behaviour: Mutex<SimBehaviour>,
     acquisitions: Mutex<Vec<SimAcquisition>>,
     starts: AtomicUsize,
+    calibrations: AtomicUsize,
 }
 
 impl SimControl {
@@ -109,6 +115,11 @@ impl SimControl {
     /// Number of start attempts entered so far.
     pub fn starts(&self) -> usize {
         self.starts.load(Ordering::SeqCst)
+    }
+
+    /// Number of completed `calibrate` presses.
+    pub fn calibrations(&self) -> usize {
+        self.calibrations.load(Ordering::SeqCst)
     }
 }
 
@@ -360,6 +371,18 @@ impl Session for SimSession {
                 OptionConstraint::None,
             ));
         }
+        if self.device.calibrate {
+            options.push(OptionInfo {
+                len: 0,
+                readable: false,
+                ..option(
+                    CALIBRATE,
+                    OptionKind::Button,
+                    OptionUnit::None,
+                    OptionConstraint::None,
+                )
+            });
+        }
         options
     }
 
@@ -422,6 +445,16 @@ impl Session for SimSession {
             inexact,
             reloaded_options: false,
         })
+    }
+
+    fn press(&mut self, name: &str) -> Result<SetOutcome, ScanError> {
+        if name != CALIBRATE || !self.device.calibrate {
+            return Err(ScanError::Unsupported(format!("option `{name}`")));
+        }
+        let delay = self.control.behaviour().calibrate_delay;
+        thread::sleep(delay);
+        self.control.calibrations.fetch_add(1, Ordering::SeqCst);
+        Ok(SetOutcome::default())
     }
 
     fn acquire(&mut self, observer: &mut dyn AcquireObserver) -> Result<Vec<RawFrame>, ScanError> {

@@ -21,7 +21,15 @@ const REFERENCE: Vec2 = Vec2::new(1024.0, 720.0);
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 fn harness(size: Vec2, zoom: f32) -> (Harness<'static, VeriScanApp>, Arc<SimControl>) {
-    let (backend, control) = SimBackend::new(vec![SimDevice::flatbed_with_transparency("flatbed")]);
+    harness_with(SimDevice::flatbed_with_transparency("flatbed"), size, zoom)
+}
+
+fn harness_with(
+    device: SimDevice,
+    size: Vec2,
+    zoom: f32,
+) -> (Harness<'static, VeriScanApp>, Arc<SimControl>) {
+    let (backend, control) = SimBackend::new(vec![device]);
     let mut backend = Some(backend);
     let harness = Harness::builder()
         .with_size(size)
@@ -739,4 +747,32 @@ fn session_ui_colour_reorder_export_profile_and_confirmations() {
     h.step();
     assert!(h.state().workspace().session.is_empty());
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn calibrate_button_runs_the_drivers_calibration() {
+    let device = SimDevice {
+        calibrate: true,
+        ..SimDevice::flatbed_with_transparency("flatbed")
+    };
+    let (mut h, control) = harness_with(device, REFERENCE, 1.0);
+    wait(&mut h, |ws| !ws.discovering);
+    h.get_by_label("Open Simulated flatbed").click();
+    wait(&mut h, |ws| ws.device.is_some());
+    control.behaviour().calibrate_delay = Duration::from_millis(300);
+    h.get_by_label("Calibrate").click();
+    h.step();
+    h.step();
+    assert_eq!(
+        h.state().workspace().job.as_ref().map(|j| j.action),
+        Some(Action::Calibrate)
+    );
+    assert!(h.query_by_label_contains("Calibrating").is_some());
+    shot(&mut h, "18-calibrating");
+    wait(&mut h, |ws| !ws.is_busy());
+    assert_eq!(control.calibrations(), 1);
+    assert!(
+        h.query_by_label_contains("Calibrated for Flatbed")
+            .is_some()
+    );
 }

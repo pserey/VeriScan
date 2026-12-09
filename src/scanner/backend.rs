@@ -18,6 +18,9 @@ pub trait Session {
     fn options(&self) -> Vec<OptionInfo>;
     fn get(&self, name: &str) -> Result<OptionValue, ScanError>;
     fn set(&mut self, name: &str, value: &OptionValue) -> Result<SetOutcome, ScanError>;
+    /// Presses a button option, such as `calibrate`. It may block until the
+    /// backend finishes the action.
+    fn press(&mut self, name: &str) -> Result<SetOutcome, ScanError>;
     /// Runs one acquisition with the current settings. The session ends the
     /// acquisition (`sane_cancel`) before returning, whatever the outcome.
     fn acquire(&mut self, observer: &mut dyn AcquireObserver) -> Result<Vec<RawFrame>, ScanError>;
