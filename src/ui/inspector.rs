@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use eframe::egui::{self, ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{self, Align, ComboBox, DragValue, Layout, RichText, ScrollArea, TextEdit, Ui};
 
 use super::components::{
     AdjustEvent, ButtonState, action_button, adjustment_slider, hint, invalid, option_row, section,
@@ -58,9 +59,48 @@ pub struct InspectorState {
     adjust_error: Option<String>,
     profile_name: String,
     profile_message: Option<Result<String, String>>,
+    /// The open folder dialog's answer: a folder, or `None` when dismissed.
+    folder_pick: Option<Receiver<Option<PathBuf>>>,
+}
+
+impl InspectorState {
+    /// Whether a folder dialog is open.
+    pub fn picking_folder(&self) -> bool {
+        self.folder_pick.is_some()
+    }
+
+    /// Opens the system folder dialog off the UI thread.
+    fn browse_folder(&mut self, ctx: &egui::Context, start: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose the export folder");
+            if start.is_dir() {
+                dialog = dialog.set_directory(&start);
+            }
+            let _ = tx.send(dialog.pick_folder());
+            ctx.request_repaint();
+        });
+        self.folder_pick = Some(rx);
+    }
+
+    /// Applies a folder chosen in the dialog.
+    fn poll_folder(&mut self, ws: &mut Workspace) {
+        let Some(rx) = &self.folder_pick else { return };
+        match rx.try_recv() {
+            Ok(Some(folder)) => {
+                self.folder_text = Some(folder.display().to_string());
+                ws.set_base_folder(folder);
+                self.folder_pick = None;
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => self.folder_pick = None,
+            Err(TryRecvError::Empty) => {}
+        }
+    }
 }
 
 pub fn show(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
+    state.poll_folder(ws);
     ui.horizontal(|ui| {
         for pane in PaneId::ALL {
             let selected = state.active == pane;
@@ -680,15 +720,28 @@ fn output_pane(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
     });
 
     section(ui, "Destination", |ui| {
+        let picking = state.picking_folder();
+        let mut browse = false;
         let text = state
             .folder_text
             .get_or_insert_with(|| ws.base_folder.display().to_string());
-        let response = ui.add(
-            TextEdit::singleline(text)
-                .id_salt("output.base-folder")
-                .desired_width(f32::INFINITY)
-                .hint_text("Base folder"),
-        );
+        let response = ui
+            .horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    browse = ui
+                        .add_enabled(!picking, egui::Button::new("Browse…"))
+                        .on_hover_text("Choose the folder in your file manager")
+                        .clicked();
+                    ui.add(
+                        TextEdit::singleline(text)
+                            .id_salt("output.base-folder")
+                            .desired_width(ui.available_width())
+                            .hint_text("Base folder"),
+                    )
+                })
+                .inner
+            })
+            .inner;
         let trimmed = text.trim().to_owned();
         let valid = PathBuf::from(&trimmed).is_absolute();
         if response.lost_focus() && valid {
@@ -696,6 +749,10 @@ fn output_pane(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
         }
         if !valid {
             invalid(ui, "Enter an absolute folder path.");
+        }
+        if browse {
+            let start = ws.base_folder.clone();
+            state.browse_folder(ui.ctx(), start);
         }
         let mut create = ws.export.subfolder.is_some();
         if ui.checkbox(&mut create, "Create subfolder").changed() {
