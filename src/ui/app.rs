@@ -344,9 +344,6 @@ fn item_edit_menu(ui: &mut Ui, ws: &mut Workspace, id: u64) {
     if item(ui, "Flip horizontally", "", true) {
         ws.flip_item(id, true);
     }
-    if item(ui, "Flip vertically", "", true) {
-        ws.flip_item(id, false);
-    }
     ui.separator();
     if item(ui, "Crop…", "", true) {
         ws.select_capture(id);
@@ -422,15 +419,8 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
             {
                 ws.move_capture(id, -1);
             }
-            ui.add_enabled_ui(selected.is_some(), |ui| {
-                ui.menu_button("Edit", |ui| {
-                    if let Some(id) = selected {
-                        item_edit_menu(ui, ws, id);
-                    }
-                })
-                .response
-                .on_hover_text("Rotate, flip, or crop the selected item");
-            });
+            ui.separator();
+            canvas::edit_tools(ui, ws);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("thumbnails")

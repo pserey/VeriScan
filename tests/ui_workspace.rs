@@ -778,15 +778,13 @@ fn captured_items_rotate_flip_and_crop_from_the_session_and_canvas() {
     h.step();
     assert!(!h.state().workspace().session[0].is_edited());
 
-    // The session strip's Edit menu flips the item.
-    h.get_by_label("Edit").click();
+    // The flip icon mirrors the item; the item's context menu resets it.
+    icon(&h, "Flip horizontally").click();
     h.step();
-    h.step();
-    shot(&mut h, "16-edit-menu");
-    h.get_by_label("Flip horizontally").click();
     h.step();
     assert!(h.state().workspace().session[0].edits.orientation.mirrored);
-    h.get_by_label("Edit").click();
+    shot(&mut h, "16-edit-icons");
+    h.get_by_label_contains("Item 1").click_secondary();
     h.step();
     h.step();
     h.get_by_label("Reset edits").click();
@@ -840,8 +838,15 @@ fn captured_items_rotate_flip_and_crop_from_the_session_and_canvas() {
     assert!(h.query_by_label("Calibrate").is_none());
 }
 
+/// The canvas toolbar's copy of an edit icon (the session strip has one too).
+fn icon<'a>(h: &'a Harness<'_, VeriScanApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    h.query_all_by_label(label)
+        .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .unwrap_or_else(|| panic!("no `{label}` icon"))
+}
+
 fn crop_tool_click(h: &mut Harness<'_, VeriScanApp>) {
-    h.get_by_label("Crop…").click();
+    icon(h, "Crop item").click();
     h.step();
     h.step();
     assert!(h.state().workspace().post_crop.is_some());

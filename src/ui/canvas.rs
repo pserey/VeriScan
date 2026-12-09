@@ -11,6 +11,7 @@ use eframe::egui::{
 
 use super::components::{ButtonState, action_button, focus_ring, hint};
 use super::display::{DISPLAY_MAX_SIDE, THUMBNAIL_MAX_SIDE, adjusted_image};
+use super::icons::{Icon, IconButton};
 use super::theme::{self, tokens};
 use crate::crop::{self, HANDLE_HIT, Handle, Viewport};
 use crate::crop_set::{CropSet, Selected};
@@ -446,10 +447,6 @@ fn toolbar(ui: &mut Ui, ws: &mut Workspace, state: &mut CanvasState) {
 
 /// Rotate and crop the shown item, or finish its crop edit.
 fn item_tools(ui: &mut Ui, ws: &mut Workspace) {
-    let Some(id) = ws.selected_capture().map(|c| c.id) else {
-        return;
-    };
-    let enabled = ws.can_edit_items();
     if ws.post_crop.is_some() {
         // The canvas caption names the keys: Enter applies, Esc cancels.
         if ui.button("Apply crop").clicked() {
@@ -467,26 +464,46 @@ fn item_tools(ui: &mut Ui, ws: &mut Workspace) {
         }
         return;
     }
-    if ui
-        .add_enabled(enabled, egui::Button::new("Crop…"))
-        .on_hover_text("Crop inside the main crop, or inside the whole scan")
-        .clicked()
-    {
-        ws.begin_post_crop();
+    edit_tools(ui, ws);
+}
+
+/// Crop, rotate, and flip buttons for the selected item, in reading order
+/// whichever way the layout runs.
+pub fn edit_tools(ui: &mut Ui, ws: &mut Workspace) {
+    let id = ws
+        .selected_capture()
+        .map(|c| c.id)
+        .filter(|_| ws.view == View::Captured);
+    let enabled = id.is_some() && ws.can_edit_items();
+    let mut icons = [
+        Icon::Crop,
+        Icon::RotateLeft,
+        Icon::RotateRight,
+        Icon::FlipHorizontal,
+    ];
+    if ui.layout().prefer_right_to_left() {
+        icons.reverse();
     }
-    if ui
-        .add_enabled(enabled, egui::Button::new("Rotate left"))
-        .on_hover_text("[")
-        .clicked()
-    {
-        ws.rotate_item(id, false);
-    }
-    if ui
-        .add_enabled(enabled, egui::Button::new("Rotate right"))
-        .on_hover_text("]")
-        .clicked()
-    {
-        ws.rotate_item(id, true);
+    for icon in icons {
+        let on = enabled && !(icon == Icon::Crop && ws.post_crop.is_some());
+        if !ui.add_enabled(on, IconButton::new(icon)).clicked() {
+            continue;
+        }
+        let Some(id) = id else { continue };
+        match icon {
+            Icon::Crop => {
+                ws.begin_post_crop();
+            }
+            Icon::RotateLeft => {
+                ws.rotate_item(id, false);
+            }
+            Icon::RotateRight => {
+                ws.rotate_item(id, true);
+            }
+            Icon::FlipHorizontal => {
+                ws.flip_item(id, true);
+            }
+        }
     }
 }
 
