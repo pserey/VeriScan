@@ -11,7 +11,7 @@ Preview what's on the scanner, crop the area you want, and scan. Reorder pages a
 
 Set preview and capture resolutions separately, and adjust colour without changing the original capture. TIFF and PNG can preserve 16 bits per channel when your scanner supports it. For film, mark multiple frames in the preview and capture them in one pass.
 
-After a scan, rotate (`[` and `]`), flip, or re-crop each item without scanning again. A frame cut from a film strip can be re-cropped anywhere inside its main crop, and a full-area scan anywhere on the bed.
+After a scan, rotate (`[` and `]`), flip, or re-crop each item without scanning again. Shift-click or Ctrl-click items in the session to rotate or flip several at once. A frame cut from a film strip can be re-cropped anywhere inside its main crop, and a full-area scan anywhere on the bed.
 
 ![VeriScan's Preview view with two numbered crops on a strip of film negatives](docs/images/film-preview.png)
 

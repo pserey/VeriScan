@@ -301,14 +301,12 @@ fn device_bar(ui: &mut Ui, ws: &mut Workspace, logo: &egui::TextureHandle) {
     });
 }
 
-/// `[` and `]` turn the shown item left and right, unless text is being typed.
+/// `[` and `]` turn the selected items left and right, unless text is being
+/// typed.
 fn item_shortcuts(ui: &mut Ui, ws: &mut Workspace) {
-    if ws.view != View::Captured || ui.ctx().text_edit_focused() {
+    if ws.view != View::Captured || ui.ctx().text_edit_focused() || ws.selected.is_none() {
         return;
     }
-    let Some(id) = ws.selected_capture().map(|c| c.id) else {
-        return;
-    };
     let (left, right) = ui.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, Key::OpenBracket),
@@ -316,18 +314,17 @@ fn item_shortcuts(ui: &mut Ui, ws: &mut Workspace) {
         )
     });
     if left || right {
-        ws.rotate_item(id, right);
+        ws.rotate_selected(right);
     }
 }
 
-/// Edit actions for one item, for the Edit menu and the item's context menu.
-fn item_edit_menu(ui: &mut Ui, ws: &mut Workspace, id: u64) {
+/// Edit actions for the selected items, for an item's context menu.
+fn item_edit_menu(ui: &mut Ui, ws: &mut Workspace) {
     let enabled = ws.can_edit_items();
     let edited = ws
         .session
         .iter()
-        .find(|c| c.id == id)
-        .is_some_and(|c| c.is_edited());
+        .any(|c| ws.is_selected(c.id) && c.is_edited());
     let item = |ui: &mut Ui, label: &str, shortcut: &str, on: bool| {
         let mut button = egui::Button::new(label);
         if !shortcut.is_empty() {
@@ -336,22 +333,21 @@ fn item_edit_menu(ui: &mut Ui, ws: &mut Workspace, id: u64) {
         ui.add_enabled(enabled && on, button).clicked()
     };
     if item(ui, "Rotate left", "[", true) {
-        ws.rotate_item(id, false);
+        ws.rotate_selected(false);
     }
     if item(ui, "Rotate right", "]", true) {
-        ws.rotate_item(id, true);
+        ws.rotate_selected(true);
     }
     if item(ui, "Flip horizontally", "", true) {
-        ws.flip_item(id, true);
+        ws.flip_selected();
     }
     ui.separator();
-    if item(ui, "Crop…", "", true) {
-        ws.select_capture(id);
+    if item(ui, "Crop…", "", ws.can_crop_selected()) {
         ws.begin_post_crop();
         ui.close();
     }
     if item(ui, "Reset edits", "", edited) {
-        ws.reset_item_edits(id);
+        ws.reset_selected_edits();
         ui.close();
     }
 }
@@ -371,7 +367,13 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
     let mut request = None;
     let mut focus_next: Option<u64> = None;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Session").color(t.muted_text));
+        let count = ws.selected_ids().len();
+        let heading = if count > 1 && ws.view == View::Captured {
+            format!("Session · {count} selected")
+        } else {
+            "Session".to_owned()
+        };
+        ui.label(RichText::new(heading).color(t.muted_text));
         // Controls stay on the right, away from Preview, Scan, and Export.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let idle = !ws.is_busy();
@@ -430,7 +432,8 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
                             for (index, capture) in captures.iter().enumerate() {
                                 let id = capture.id;
                                 let texture = textures.thumbnail(ui.ctx(), capture);
-                                let selected = ws.selected == Some(id) && ws.view == View::Captured;
+                                let selected = ws.is_selected(id) && ws.view == View::Captured;
+                                let shown = ws.selected == Some(id) && ws.view == View::Captured;
                                 let size = Vec2::new(72.0, 56.0);
                                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                                 let response = ui.interact(rect, thumbnail_id(id), Sense::click());
@@ -480,7 +483,7 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
                                 let galley = painter.layout_no_wrap(
                                     label,
                                     theme::small(),
-                                    if selected { t.on_accent } else { t.text },
+                                    if shown { t.on_accent } else { t.text },
                                 );
                                 let tag = egui::Rect::from_min_size(
                                     rect.left_top() + Vec2::new(3.0, 3.0),
@@ -489,7 +492,7 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
                                 painter.rect_filled(
                                     tag,
                                     2.0,
-                                    if selected {
+                                    if shown {
                                         t.accent
                                     } else {
                                         t.window.gamma_multiply(0.9)
@@ -552,11 +555,21 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
                                 }
                                 if response.clicked() {
                                     response.request_focus();
+                                    let modifiers = ui.input(|i| i.modifiers);
+                                    if modifiers.shift {
+                                        ws.select_range(id);
+                                    } else if modifiers.command {
+                                        ws.toggle_selected(id);
+                                    } else {
+                                        ws.select_capture(id);
+                                    }
+                                }
+                                // A right-click inside the selection keeps it.
+                                if response.secondary_clicked() && !ws.is_selected(id) {
                                     ws.select_capture(id);
                                 }
                                 response.context_menu(|ui| {
-                                    ws.select_capture(id);
-                                    item_edit_menu(ui, ws, id);
+                                    item_edit_menu(ui, ws);
                                     ui.separator();
                                     let position = ws.session.iter().position(|c| c.id == id);
                                     let last = ws.session.len().saturating_sub(1);

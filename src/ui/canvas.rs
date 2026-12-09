@@ -467,14 +467,12 @@ fn item_tools(ui: &mut Ui, ws: &mut Workspace) {
     edit_tools(ui, ws);
 }
 
-/// Crop, rotate, and flip buttons for the selected item, in reading order
-/// whichever way the layout runs.
+/// Crop, rotate, and flip buttons, in reading order whichever way the
+/// layout runs. Rotate and flip apply to every selected item; crop only to
+/// a single one.
 pub fn edit_tools(ui: &mut Ui, ws: &mut Workspace) {
-    let id = ws
-        .selected_capture()
-        .map(|c| c.id)
-        .filter(|_| ws.view == View::Captured);
-    let enabled = id.is_some() && ws.can_edit_items();
+    let enabled =
+        ws.view == View::Captured && ws.selected_capture().is_some() && ws.can_edit_items();
     let mut icons = [
         Icon::Crop,
         Icon::RotateLeft,
@@ -485,23 +483,25 @@ pub fn edit_tools(ui: &mut Ui, ws: &mut Workspace) {
         icons.reverse();
     }
     for icon in icons {
-        let on = enabled && !(icon == Icon::Crop && ws.post_crop.is_some());
+        let on = match icon {
+            Icon::Crop => ws.can_crop_selected() && ws.post_crop.is_none(),
+            _ => enabled,
+        };
         if !ui.add_enabled(on, IconButton::new(icon)).clicked() {
             continue;
         }
-        let Some(id) = id else { continue };
         match icon {
             Icon::Crop => {
                 ws.begin_post_crop();
             }
             Icon::RotateLeft => {
-                ws.rotate_item(id, false);
+                ws.rotate_selected(false);
             }
             Icon::RotateRight => {
-                ws.rotate_item(id, true);
+                ws.rotate_selected(true);
             }
             Icon::FlipHorizontal => {
-                ws.flip_item(id, true);
+                ws.flip_selected();
             }
         }
     }

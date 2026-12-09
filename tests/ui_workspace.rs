@@ -879,3 +879,47 @@ fn calibrate_button_runs_the_drivers_calibration() {
             .is_some()
     );
 }
+
+#[test]
+fn shift_selected_items_rotate_and_flip_together() {
+    let (mut h, _control) = harness(REFERENCE, 1.0);
+    one_full_scan(&mut h);
+    for _ in 0..2 {
+        click_footer(&h, "Scan");
+        h.step();
+        wait(&mut h, |ws| !ws.is_busy());
+    }
+    let size = |h: &Harness<'_, VeriScanApp>, i: usize| {
+        let c = &h.state().workspace().session[i];
+        (c.image.width, c.image.height)
+    };
+    let (w, hgt) = size(&h, 0);
+
+    h.get_by_label_contains("Item 1").click();
+    h.step();
+    h.get_by_label_contains("Item 2")
+        .click_modifiers(Modifiers::SHIFT);
+    h.step();
+    h.step();
+    assert_eq!(h.state().workspace().selected_ids().len(), 2);
+    assert!(h.query_by_label_contains("2 selected").is_some());
+
+    // `]` turns both selected items; item 3 is untouched.
+    h.key_press(Key::CloseBracket);
+    h.step();
+    assert_eq!(size(&h, 0), (hgt, w));
+    assert_eq!(size(&h, 1), (hgt, w));
+    assert_eq!(size(&h, 2), (w, hgt));
+    icon(&h, "Flip horizontally").click();
+    h.step();
+    h.step();
+    let ws = h.state().workspace();
+    assert!(ws.session[0].edits.orientation.mirrored && ws.session[1].edits.orientation.mirrored);
+    assert!(!ws.session[2].is_edited());
+    shot(&mut h, "19-batch-selection");
+
+    // Crop is for one item at a time.
+    icon(&h, "Crop item").click();
+    h.step();
+    assert!(h.state().workspace().post_crop.is_none());
+}

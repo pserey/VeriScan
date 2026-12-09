@@ -284,7 +284,13 @@ pub struct Workspace {
     pub job: Option<JobStatus>,
     pub live_image: Option<LiveImage>,
     pub session: Vec<Capture>,
+    /// The item the canvas shows.
     pub selected: Option<u64>,
+    /// Further items selected with Shift or Ctrl; rotate and flip apply to
+    /// them along with `selected`.
+    pub also_selected: Vec<u64>,
+    /// Where a Shift range starts.
+    anchor: Option<u64>,
     pub view: View,
     pub notice: Option<Notice>,
     pub base_folder: PathBuf,
@@ -340,6 +346,8 @@ impl Workspace {
             live_image: None,
             session: Vec::new(),
             selected: None,
+            also_selected: Vec::new(),
+            anchor: None,
             view: View::Preview,
             notice: None,
             base_folder,
@@ -796,11 +804,68 @@ impl Workspace {
         }
     }
 
+    /// Shows and selects one item, dropping any other selection.
     pub fn select_capture(&mut self, id: u64) {
         if self.session.iter().any(|c| c.id == id) {
             self.selected = Some(id);
+            self.also_selected.clear();
+            self.anchor = Some(id);
             self.view = View::Captured;
         }
+    }
+
+    /// Shift-click: selects every item from the anchor to `id` and shows `id`.
+    pub fn select_range(&mut self, id: u64) {
+        let Some(to) = self.position(id) else { return };
+        let from = self
+            .anchor
+            .or(self.selected)
+            .and_then(|a| self.position(a))
+            .unwrap_or(to);
+        let (lo, hi) = (from.min(to), from.max(to));
+        self.also_selected = self.session[lo..=hi]
+            .iter()
+            .map(|c| c.id)
+            .filter(|c| *c != id)
+            .collect();
+        self.selected = Some(id);
+        self.view = View::Captured;
+    }
+
+    /// Ctrl-click: adds `id` to the selection and shows it, or takes it out.
+    /// The last selected item stays selected.
+    pub fn toggle_selected(&mut self, id: u64) {
+        if !self.session.iter().any(|c| c.id == id) {
+            return;
+        }
+        self.view = View::Captured;
+        if self.selected == Some(id) {
+            if let Some(next) = self.selected_ids().into_iter().find(|c| *c != id) {
+                self.also_selected.retain(|c| *c != next);
+                self.selected = Some(next);
+            }
+        } else if self.also_selected.contains(&id) {
+            self.also_selected.retain(|c| *c != id);
+        } else {
+            if let Some(current) = self.selected {
+                self.also_selected.push(current);
+            }
+            self.selected = Some(id);
+        }
+        self.anchor = Some(id);
+    }
+
+    pub fn is_selected(&self, id: u64) -> bool {
+        self.selected == Some(id) || self.also_selected.contains(&id)
+    }
+
+    /// Every selected item, in session order.
+    pub fn selected_ids(&self) -> Vec<u64> {
+        self.session
+            .iter()
+            .map(|c| c.id)
+            .filter(|id| self.is_selected(*id))
+            .collect()
     }
 
     // ----- session ------------------------------------------------------------
@@ -839,6 +904,10 @@ impl Workspace {
                 .or_else(|| self.session.last())
                 .map(|c| c.id);
         }
+        self.also_selected.retain(|c| *c != id);
+        if self.anchor == Some(id) {
+            self.anchor = self.selected;
+        }
         if self.session.is_empty() {
             self.view = View::Preview;
         }
@@ -862,6 +931,8 @@ impl Workspace {
         }
         self.session.clear();
         self.selected = None;
+        self.also_selected.clear();
+        self.anchor = None;
         self.view = View::Preview;
         self.notice = None;
         self.post_crop = None;
@@ -919,21 +990,40 @@ impl Workspace {
         self.export_results.is_none()
     }
 
-    fn update_edits(&mut self, id: u64, change: impl FnOnce(&Capture) -> Edits) -> bool {
+    fn update_edits(&mut self, id: u64, change: impl Fn(&Capture) -> Edits + Sync) -> bool {
+        self.update_many(&[id], change)
+    }
+
+    /// Changes the edits of several items, rendering them in parallel.
+    /// Returns whether any changed.
+    fn update_many(&mut self, ids: &[u64], change: impl Fn(&Capture) -> Edits + Sync) -> bool {
         if !self.can_edit_items() {
             return false;
         }
-        let Some(capture) = self.session.iter_mut().find(|c| c.id == id) else {
-            return false;
-        };
-        let edits = change(capture);
-        if edits == capture.edits {
+        let mut changed: Vec<&mut Capture> = self
+            .session
+            .iter_mut()
+            .filter(|c| ids.contains(&c.id))
+            .filter_map(|c| {
+                let edits = change(c);
+                (edits != c.edits).then(|| {
+                    c.edits = edits;
+                    c
+                })
+            })
+            .collect();
+        if changed.is_empty() {
             return false;
         }
-        capture.edits = edits;
-        capture.image = capture.render();
-        capture.revision += 1;
-        capture.exported = false;
+        std::thread::scope(|scope| {
+            for capture in &mut changed {
+                scope.spawn(move || capture.image = capture.render());
+            }
+        });
+        for capture in changed {
+            capture.revision += 1;
+            capture.exported = false;
+        }
         self.sync_post_crop();
         true
     }
@@ -961,6 +1051,41 @@ impl Workspace {
         })
     }
 
+    /// Turns every selected item a quarter turn.
+    pub fn rotate_selected(&mut self, clockwise: bool) -> bool {
+        let ids = self.selected_ids();
+        self.update_many(&ids, |c| Edits {
+            orientation: c.edits.orientation.rotated(clockwise),
+            ..c.edits
+        })
+    }
+
+    /// Mirrors every selected item left to right.
+    pub fn flip_selected(&mut self) -> bool {
+        let ids = self.selected_ids();
+        self.update_many(&ids, |c| Edits {
+            orientation: c.edits.orientation.flipped_horizontally(),
+            ..c.edits
+        })
+    }
+
+    /// Returns every selected item to what was captured. Colour is kept.
+    pub fn reset_selected_edits(&mut self) -> bool {
+        let ids = self.selected_ids();
+        self.update_many(&ids, |c| Edits {
+            crop: c.origin,
+            orientation: Orientation::default(),
+        })
+    }
+
+    /// Crop edits one item at a time.
+    pub fn can_crop_selected(&self) -> bool {
+        self.view == View::Captured
+            && self.selected.is_some()
+            && self.also_selected.is_empty()
+            && self.can_edit_items()
+    }
+
     /// Sets the item's crop, in its frame's pixels.
     pub fn crop_item(&mut self, id: u64, rect: PixelRect) -> bool {
         self.update_edits(id, |c| Edits {
@@ -979,7 +1104,7 @@ impl Workspace {
 
     /// Opens a crop edit on the selected item.
     pub fn begin_post_crop(&mut self) -> bool {
-        if self.view != View::Captured || !self.can_edit_items() {
+        if !self.can_crop_selected() {
             return false;
         }
         let Some(capture) = self.selected_capture() else {
@@ -1447,6 +1572,8 @@ impl Workspace {
             ..Capture::new(self.next_capture, image, frame)
         });
         self.selected = Some(self.next_capture);
+        self.also_selected.clear();
+        self.anchor = self.selected;
         self.view = View::Captured;
     }
 
@@ -2434,5 +2561,61 @@ mod tests {
             notice.text.starts_with("Calibrated for Flatbed at"),
             "{notice:?}"
         );
+    }
+
+    // ----- multi-selection -----------------------------------------------------
+
+    #[test]
+    fn shift_and_ctrl_select_several_items_for_rotate_and_flip() {
+        let (mut ws, _control) = with_captures(4);
+        let [a, b, c, d] = ids(&ws)[..] else {
+            unreachable!()
+        };
+        ws.select_capture(b);
+        ws.select_range(d);
+        assert_eq!(ws.selected, Some(d), "the clicked item is shown");
+        assert_eq!(ws.selected_ids(), [b, c, d]);
+        // A second Shift-click keeps the anchor.
+        ws.select_range(a);
+        assert_eq!(ws.selected_ids(), [a, b]);
+        // Ctrl adds and removes single items.
+        ws.toggle_selected(d);
+        assert_eq!(ws.selected_ids(), [a, b, d]);
+        ws.toggle_selected(b);
+        assert_eq!(ws.selected_ids(), [a, d]);
+        assert!(!ws.can_crop_selected(), "crop takes one item");
+        assert!(!ws.begin_post_crop());
+
+        let sizes = |ws: &Workspace| -> Vec<(u32, u32)> {
+            ws.session
+                .iter()
+                .map(|c| (c.image.width, c.image.height))
+                .collect()
+        };
+        let before = sizes(&ws);
+        assert!(ws.rotate_selected(true));
+        let after = sizes(&ws);
+        for (i, id) in [a, b, c, d].into_iter().enumerate() {
+            let turned = (before[i].1, before[i].0);
+            let expected = if ws.is_selected(id) {
+                turned
+            } else {
+                before[i]
+            };
+            assert_eq!(after[i], expected, "item {}", i + 1);
+        }
+        assert!(ws.flip_selected());
+        assert!(ws.session[0].edits.orientation.mirrored);
+        assert!(!ws.session[1].is_edited() && !ws.session[2].is_edited());
+        assert!(ws.reset_selected_edits());
+        assert!(ws.session.iter().all(|c| !c.is_edited()));
+
+        // A plain click, removal, and a new capture each narrow the selection.
+        ws.toggle_selected(c);
+        ws.remove_capture(c);
+        assert!(!ws.selected_ids().contains(&c));
+        ws.select_capture(b);
+        assert_eq!(ws.selected_ids(), [b]);
+        assert!(ws.can_crop_selected());
     }
 }
