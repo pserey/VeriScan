@@ -26,7 +26,7 @@ After a scan, rotate (`[` and `]`), flip, or re-crop each item without scanning 
 [Install SANE](#set-up-your-scanner), then run this command to install VeriScan on any x86_64 Linux distribution:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/pserey/VeriScan/main/install.sh | sh
+curl -fsSL https://pserey.dev/veriscan | sh
 ```
 
 The script downloads the AppImage from the [latest release](https://github.com/pserey/VeriScan/releases/latest), checks its SHA-256 checksum, and installs it to `~/.local/opt/veriscan`. It links the AppImage as `~/.local/bin/veriscan` and adds VeriScan to your app launcher. It needs no root access, and you don't need Rust to run VeriScan. The AppImage uses your system's SANE runtime, scanner backends, and configuration.
@@ -36,7 +36,7 @@ Run the same command again to update. To install a specific release, set `VERISC
 To uninstall VeriScan:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/pserey/VeriScan/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://pserey.dev/veriscan | sh -s -- --uninstall
 ```
 
 If FUSE is unavailable, launch VeriScan with `veriscan --appimage-extract-and-run`.

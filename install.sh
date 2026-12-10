@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install or uninstall the VeriScan AppImage for the current user.
 #
-#   curl -fsSL <url>/install.sh | sh                  install the latest release
-#   curl -fsSL <url>/install.sh | sh -s -- --uninstall
+#   curl -fsSL https://pserey.dev/veriscan | sh                  install the latest release
+#   curl -fsSL https://pserey.dev/veriscan | sh -s -- --uninstall
 #
 # VERISCAN_VERSION=0.1.3 pins a release instead of the latest one.
 
