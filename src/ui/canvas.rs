@@ -312,7 +312,8 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
     }
 
     if ws.view == View::Preview && ws.bounds().is_some() {
-        crop_interaction(ui, ws, state, &view, &response);
+        let texture = texture.as_ref().map(TextureHandle::id);
+        crop_interaction(ui, ws, state, &view, &response, texture);
         if ws.preview.is_none() {
             empty_state(ui, ws, rect);
         }
@@ -676,30 +677,13 @@ fn post_crop_interaction(
         state.drag = None;
     }
 
-    // Shade the frame, then show the crop at full brightness through a mesh
-    // that follows its turned corners.
+    // Shade the frame around the turned crop.
     let Some(post) = &ws.post_crop else { return };
     let crops = shown_crop(post);
     let painter = ui.painter_at(view.canvas);
     let t = tokens();
-    painter.rect_filled(view.area_rect(bounds), 0.0, Color32::from_black_alpha(150));
+    shade_outside(&painter, view, &crops, bounds, texture, 150);
     let corners = polygon(view, crops.corners());
-    if let Some(texture) = texture {
-        let mut mesh = egui::Mesh::with_texture(texture);
-        for ((x, y), pos) in crops.corners().into_iter().zip(&corners) {
-            let uv = egui::pos2(
-                ((x - bounds.x) / bounds.width) as f32,
-                ((y - bounds.y) / bounds.height) as f32,
-            );
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: *pos,
-                uv,
-                color: Color32::WHITE,
-            });
-        }
-        mesh.indices = vec![0, 1, 2, 0, 2, 3];
-        painter.add(Shape::mesh(mesh));
-    }
     let fits = post.fits();
     let colour = if fits { t.accent } else { t.error };
     outline(&painter, &corners, Stroke::new(1.5, colour), false);
@@ -836,6 +820,7 @@ fn crop_interaction(
     state: &mut CanvasState,
     view: &Viewport,
     response: &egui::Response,
+    texture: Option<egui::TextureId>,
 ) {
     let Some(bounds) = ws.bounds() else { return };
     let editable = ws.preview.is_some();
@@ -1073,7 +1058,15 @@ fn crop_interaction(
     }
 
     if editable && let Some(crops) = &ws.crop {
-        paint_crops(ui, view, crops, bounds, sub_crops, response.has_focus());
+        paint_crops(
+            ui,
+            view,
+            crops,
+            bounds,
+            texture,
+            sub_crops,
+            response.has_focus(),
+        );
     }
     if let Some(draft) = state.draft {
         paint_draft(ui, view, draft);
@@ -1127,11 +1120,45 @@ fn paint_handles(painter: &egui::Painter, view: &Viewport, crops: &CropSet, loca
     }
 }
 
+/// Darkens the frame outside the main crop at any angle: shades the whole
+/// frame, then shows the crop at full brightness through a mesh that follows
+/// its corners. The mesh is clipped to the frame, so a crop that runs off the
+/// frame does not smear its edge pixels.
+fn shade_outside(
+    painter: &egui::Painter,
+    view: &Viewport,
+    crops: &CropSet,
+    bounds: Area,
+    texture: Option<egui::TextureId>,
+    alpha: u8,
+) {
+    let frame = view.area_rect(bounds);
+    painter.rect_filled(frame, 0.0, Color32::from_black_alpha(alpha));
+    let Some(texture) = texture else { return };
+    let mut mesh = egui::Mesh::with_texture(texture);
+    for (x, y) in crops.corners() {
+        let uv = egui::pos2(
+            ((x - bounds.x) / bounds.width) as f32,
+            ((y - bounds.y) / bounds.height) as f32,
+        );
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: view.to_screen(x, y),
+            uv,
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices = vec![0, 1, 2, 0, 2, 3];
+    painter
+        .with_clip_rect(painter.clip_rect().intersect(frame))
+        .add(Shape::mesh(mesh));
+}
+
 fn paint_crops(
     ui: &Ui,
     view: &Viewport,
     crops: &CropSet,
     bounds: Area,
+    texture: Option<egui::TextureId>,
     sub_crops: bool,
     focused: bool,
 ) {
@@ -1141,34 +1168,7 @@ fn paint_crops(
     let main_points = polygon(view, crops.corners());
     let main_selected = crops.selected == Selected::Main;
 
-    // Dim outside an unrotated main crop.
-    if !crops.is_rotated() {
-        let crop_rect = view.area_rect(crops.main);
-        let image_rect = view.area_rect(bounds);
-        let shade = Color32::from_black_alpha(120);
-        for band in [
-            Rect::from_min_max(
-                image_rect.min,
-                egui::pos2(image_rect.max.x, crop_rect.min.y),
-            ),
-            Rect::from_min_max(
-                egui::pos2(image_rect.min.x, crop_rect.max.y),
-                image_rect.max,
-            ),
-            Rect::from_min_max(
-                egui::pos2(image_rect.min.x, crop_rect.min.y),
-                egui::pos2(crop_rect.min.x, crop_rect.max.y),
-            ),
-            Rect::from_min_max(
-                egui::pos2(crop_rect.max.x, crop_rect.min.y),
-                egui::pos2(image_rect.max.x, crop_rect.max.y),
-            ),
-        ] {
-            if band.is_positive() {
-                painter.rect_filled(band, 0.0, shade);
-            }
-        }
-    }
+    shade_outside(&painter, view, crops, bounds, texture, 120);
 
     // Main crop: dashed and labelled when it holds sub-crops (film), solid
     // otherwise. A dark under-stroke keeps it legible on light scans.
