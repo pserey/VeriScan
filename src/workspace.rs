@@ -575,6 +575,7 @@ impl Workspace {
         if let Some(path) = &self.prefs_path
             && let Err(error) = self.prefs.save(path)
         {
+            log::warn!("could not save preferences to {}: {error}", path.display());
             self.notice = Some(Notice {
                 level: NoticeLevel::Warning,
                 text: format!("Could not save preferences: {error}"),
@@ -712,6 +713,17 @@ impl Workspace {
         }
         // One acquisition of the main crop's bounds; sub-crops are cut from it.
         self.scan_crops = self.crop.clone().filter(CropSet::needs_extraction);
+        if let Some(crops) = &self.crop {
+            log::info!(
+                "scan requested: main crop {}, angle {}°, {} sub-crop(s), acquiring {}",
+                crops.main,
+                crops.angle,
+                crops.subs.len(),
+                crops.bounds(),
+            );
+        } else {
+            log::info!("scan requested: no crop");
+        }
         let job = self.scanner.capture(self.scan_area());
         self.job = Some(JobStatus::new(
             Action::Scan,
@@ -785,6 +797,13 @@ impl Workspace {
             }
         }
         let saved = report.files.len();
+        match &report.failure {
+            None => log::info!("export saved {saved} file(s)"),
+            Some(error) => log::error!(
+                "export saved {saved} of {} file(s), then failed: {error}",
+                report.total_files
+            ),
+        }
         let place = |files: &[PathBuf]| match files {
             [one] => one.display().to_string(),
             _ => files
@@ -1626,6 +1645,16 @@ impl Workspace {
 
     /// Cuts the sub-crops from `raster` off the UI thread.
     fn start_extraction(&mut self, raster: Arc<ScanImage>, crops: CropSet) {
+        log::info!(
+            "cutting {} output(s) from {} x {} px at {} dpi, acquired {}",
+            crops.outputs().len(),
+            raster.width,
+            raster.height,
+            raster.dpi,
+            raster
+                .area
+                .map_or_else(|| "unknown".into(), |a| a.to_string()),
+        );
         let (tx, rx) = mpsc::channel();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
@@ -1652,11 +1681,13 @@ impl Workspace {
         let scanner_done = self.job.as_ref().is_some_and(|j| j.job.is_none());
         match result {
             Ok(images) => {
+                log::info!("cut {} image(s)", images.len());
                 for (image, frame) in images {
                     self.push_capture(Arc::new(image), frame);
                 }
             }
             Err(error) => {
+                log::error!("could not cut the sub-crops: {error}");
                 self.notice = Some(Notice {
                     level: NoticeLevel::Error,
                     text: format!("Could not cut the sub-crops: {error}. Nothing was added."),
@@ -1684,6 +1715,7 @@ impl Workspace {
     }
 
     fn error(&mut self, context: &str, error: &ScanError) {
+        log::error!("{context}: {error}");
         self.notice = Some(Notice {
             level: NoticeLevel::Error,
             text: format!("{context}: {error}."),

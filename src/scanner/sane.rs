@@ -83,7 +83,26 @@ impl Session for SaneSession<'_> {
             .ok_or_else(|| ScanError::Unsupported(format!("option `{name}`")))?;
         let value = to_value(kind, value)
             .ok_or_else(|| ScanError::Invalid(format!("{value:?} for `{name}`")))?;
-        let info = self.device.set_value(name, value).map_err(map_error)?;
+        let requested = format!("{value:?}");
+        let info = match self.device.set_value(name, value) {
+            Ok(info) => info,
+            Err(error) => {
+                log::warn!("set {name} = {requested} failed: {error}");
+                return Err(map_error(error));
+            }
+        };
+        if info.inexact() {
+            let actual = self.device.value(name).map(|v| format!("{v:?}"));
+            log::info!(
+                "set {name} = {requested}, inexact: now {}",
+                actual.unwrap_or_else(|e| format!("unreadable ({e})"))
+            );
+        } else {
+            log::info!("set {name} = {requested}");
+        }
+        if info.reload_options() {
+            log::debug!("options reloaded after setting {name}");
+        }
         Ok(SetOutcome {
             inexact: info.inexact(),
             reloaded_options: info.reload_options(),
@@ -91,7 +110,11 @@ impl Session for SaneSession<'_> {
     }
 
     fn press(&mut self, name: &str) -> Result<SetOutcome, ScanError> {
-        let info = self.device.press(name).map_err(map_error)?;
+        log::info!("press {name}");
+        let info = self.device.press(name).map_err(|error| {
+            log::warn!("press {name} failed: {error}");
+            map_error(error)
+        })?;
         Ok(SetOutcome {
             inexact: false,
             reloaded_options: info.reload_options(),
@@ -112,10 +135,14 @@ impl Session for SaneSession<'_> {
                     return read_frames(&mut source, observer);
                 }
                 Err(libsane::Error::WarmingUp) => {
+                    log::debug!("sane_start: warming up");
                     observer.warming_up();
                     thread::sleep(WARM_UP_RETRY);
                 }
-                Err(error) => return Err(map_error(error)),
+                Err(error) => {
+                    log::warn!("sane_start failed: {error}");
+                    return Err(map_error(error));
+                }
             }
         }
     }

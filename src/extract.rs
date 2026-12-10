@@ -171,11 +171,17 @@ fn extract_one<T: Sample>(
             && px <= raster.width as f64 + COVERAGE_SLACK
             && py <= raster.height as f64 + COVERAGE_SLACK
     };
-    if !crops
-        .corners_of(local)
-        .iter()
-        .all(|c| inside(to_raster(*c)))
-    {
+    let corners = crops.corners_of(local).map(to_raster);
+    if !corners.iter().all(|c| inside(*c)) {
+        let corners = corners.map(|(x, y)| format!("({x:.2}, {y:.2})"));
+        log::warn!(
+            "output {index} not covered: corners {} px (TL, TR, BR, BL) vs raster {} x {} px \
+             (slack {COVERAGE_SLACK} px); acquired {acquired} at {dpi} dpi, angle {}°, local {local}",
+            corners.join(" "),
+            raster.width,
+            raster.height,
+            crops.angle,
+        );
         return Err(not_covered(index, crops));
     }
     let mut out = Vec::with_capacity(out_w * out_h * ch);

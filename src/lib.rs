@@ -4,6 +4,7 @@ pub mod crop_set;
 pub mod edit;
 pub mod export;
 pub mod extract;
+pub mod logging;
 pub mod prefs;
 pub mod scanner;
 pub mod ui;

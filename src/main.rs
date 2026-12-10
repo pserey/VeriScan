@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use eframe::egui;
+use veriscan::logging;
 use veriscan::prefs::{self, Prefs};
 use veriscan::scanner::Scanner;
 use veriscan::scanner::sim::{SimBackend, SimDevice};
@@ -51,6 +52,16 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    if let Some(path) = logging::init(None) {
+        log::info!("---- VeriScan started; logging to {}", path.display());
+    }
+    for (key, value) in logging::system_details() {
+        log::info!("{key}: {value}");
+    }
+    log::info!(
+        "scanner: {}",
+        if args.simulated { "simulated" } else { "SANE" }
+    );
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VeriScan")

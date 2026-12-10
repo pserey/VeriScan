@@ -60,4 +60,10 @@ Install your distribution's SANE package and run `scanimage -L` as your normal u
 
 Available scan settings depend on your scanner and its SANE backend. If the backend can calibrate without scanning, the Input pane shows **Calibrate**, so you can calibrate before a session instead of running a throwaway scan. Film scanning requires a transparency source. Negatives are captured as negatives for conversion in a separate editor.
 
+## Logs
+
+VeriScan writes a log to `~/.local/state/veriscan/logs/veriscan.log` (or `$XDG_STATE_HOME/veriscan/logs/`). It records the app version, your system, the scanner model and SANE backend, the scanner's options, scan settings, and errors. The log stays on your computer: VeriScan sends nothing anywhere. It is rotated at 1 MiB, and at most three files are kept. When you report a bug, attach `veriscan.log`.
+
+Set `VERISCAN_LOG=debug` for more detail, or `VERISCAN_LOG=off` to turn logging off.
+
 VeriScan uses the [MIT License](LICENSE).

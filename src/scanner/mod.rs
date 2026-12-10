@@ -42,7 +42,14 @@ pub struct Scanner {
 impl Scanner {
     /// Starts a worker that initialises system SANE on its own thread.
     pub fn spawn_sane(waker: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
-        Self::spawn(SaneBackend::init, waker)
+        Self::spawn(
+            || {
+                let backend = SaneBackend::init()?;
+                log::info!("libsane {}", backend.version());
+                Ok(backend)
+            },
+            waker,
+        )
     }
 
     /// Starts a worker for any backend. `create` runs on the worker thread;
@@ -61,10 +68,13 @@ impl Scanner {
             .name("veriscan-scanner".into())
             .spawn(move || match create() {
                 Ok(backend) => worker::run(backend, command_rx, worker_shared),
-                Err(error) => worker_shared.emit(Event::Error {
-                    context: "Could not start the scanner service".into(),
-                    error,
-                }),
+                Err(error) => {
+                    log::error!("could not start the scanner service: {error}");
+                    worker_shared.emit(Event::Error {
+                        context: "Could not start the scanner service".into(),
+                        error,
+                    })
+                }
             })
             .expect("spawn scanner worker thread");
         Self {

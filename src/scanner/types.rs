@@ -286,6 +286,17 @@ impl Area {
     }
 }
 
+/// `x,y WxH mm`, to a micrometre, for logs.
+impl fmt::Display for Area {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:.3},{:.3} {:.3}x{:.3} mm",
+            self.x, self.y, self.width, self.height
+        )
+    }
+}
+
 /// Typed device capabilities for the current source.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Capabilities {

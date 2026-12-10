@@ -188,11 +188,17 @@ pub(crate) fn run<B: Backend>(backend: B, commands: Receiver<Command>, shared: A
     while let Ok(command) = commands.recv() {
         match command {
             Command::Shutdown => break,
-            Command::RefreshDevices => shared.emit(Event::Devices(backend.devices())),
+            Command::RefreshDevices => {
+                let devices = backend.devices();
+                log_devices(&devices);
+                shared.emit(Event::Devices(devices));
+            }
             Command::Open(name) => {
                 session = None;
+                log::info!("opening {name}");
                 match backend.open(&name) {
                     Ok(opened) => {
+                        log_opened(&opened);
                         let (capabilities, settings) = read_state(&opened);
                         shared.emit(Event::Opened {
                             device: opened.name().to_owned(),
@@ -201,14 +207,18 @@ pub(crate) fn run<B: Backend>(backend: B, commands: Receiver<Command>, shared: A
                         });
                         session = Some(opened);
                     }
-                    Err(error) => shared.emit(Event::Error {
-                        context: format!("Could not open {name}"),
-                        error,
-                    }),
+                    Err(error) => {
+                        log::warn!("could not open {name}: {error}");
+                        shared.emit(Event::Error {
+                            context: format!("Could not open {name}"),
+                            error,
+                        })
+                    }
                 }
             }
             Command::Close => {
                 if session.take().is_some() {
+                    log::info!("closed the scanner");
                     shared.emit(Event::Closed);
                 }
             }
@@ -223,15 +233,21 @@ pub(crate) fn run<B: Backend>(backend: B, commands: Receiver<Command>, shared: A
                     s.set(&name, &value).map(|_| ())
                 })
             }
-            Command::Preview { job, dpi } => run_job(&mut session, &shared, job, |s, obs| {
-                preview(s, obs, dpi).map(|image| Some((JobKind::Preview, image)))
-            }),
-            Command::Capture { job, area } => run_job(&mut session, &shared, job, |s, obs| {
-                capture(s, obs, area).map(|image| Some((JobKind::Capture, image)))
-            }),
-            Command::Calibrate { job } => run_job(&mut session, &shared, job, |s, obs| {
-                calibrate(s, obs).map(|()| None)
-            }),
+            Command::Preview { job, dpi } => {
+                run_job(&mut session, &shared, job, "preview", |s, obs| {
+                    preview(s, obs, dpi).map(|image| Some((JobKind::Preview, image)))
+                })
+            }
+            Command::Capture { job, area } => {
+                run_job(&mut session, &shared, job, "capture", |s, obs| {
+                    capture(s, obs, area).map(|image| Some((JobKind::Capture, image)))
+                })
+            }
+            Command::Calibrate { job } => {
+                run_job(&mut session, &shared, job, "calibration", |s, obs| {
+                    calibrate(s, obs).map(|()| None)
+                })
+            }
         }
     }
 }
@@ -251,12 +267,64 @@ fn with_session<S: Session>(
         return;
     };
     if let Err(error) = change(session) {
+        log::warn!("{context}: {error}");
         shared.emit(Event::Error {
             context: context.to_owned(),
             error,
         });
     }
     emit_state(session, shared);
+}
+
+fn log_devices(devices: &Result<Vec<DeviceSummary>, ScanError>) {
+    match devices {
+        Ok(devices) if devices.is_empty() => log::info!("no scanners found"),
+        Ok(devices) => {
+            for d in devices {
+                log::info!("found {} ({}, {}, {})", d.name, d.vendor, d.model, d.kind);
+            }
+        }
+        Err(error) => log::warn!("could not list scanners: {error}"),
+    }
+}
+
+/// Logs the backend and every option with its current value, so a report
+/// shows what the driver offers.
+fn log_opened<S: Session>(session: &S) {
+    let name = session.name();
+    let backend = name.split(':').next().unwrap_or(name);
+    log::info!("opened {name} (backend {backend})");
+    for o in session.options() {
+        let value = if o.active && o.readable {
+            session
+                .get(&o.name)
+                .map_or_else(|e| format!("<{e}>"), |v| format!("{v:?}"))
+        } else {
+            "-".into()
+        };
+        log::info!(
+            "option {} = {value} [{:?} {:?} {:?}{}{}]",
+            o.name,
+            o.kind,
+            o.unit,
+            o.constraint,
+            if o.active { "" } else { " inactive" },
+            if o.settable { "" } else { " read-only" },
+        );
+    }
+}
+
+fn log_settings(what: &str, settings: &Settings) {
+    let area = settings
+        .area
+        .map_or_else(|| "unknown".into(), |a| a.to_string());
+    log::info!(
+        "{what}: source {:?}, mode {:?}, {:?} dpi, depth {:?}, area {area}",
+        settings.source,
+        settings.mode,
+        settings.resolution,
+        settings.depth,
+    );
 }
 
 fn emit_state<S: Session>(session: &S, shared: &Shared) {
@@ -362,8 +430,11 @@ fn run_job<S: Session>(
     session: &mut Option<S>,
     shared: &Arc<Shared>,
     job: JobId,
+    what: &str,
     body: impl FnOnce(&mut S, &mut JobObserver) -> Result<Option<(JobKind, ScanImage)>, ScanError>,
 ) {
+    log::info!("job {} {what}: started", job.0);
+    let started = Instant::now();
     if !shared.begin(job) {
         shared.finish(job, JobOutcome::Cancelled);
         return;
@@ -387,13 +458,48 @@ fn run_job<S: Session>(
         Err(ScanError::Cancelled) => JobOutcome::Cancelled,
         Err(error) => JobOutcome::Failed(error),
     };
+    let elapsed = started.elapsed().as_secs_f64();
+    match &outcome {
+        JobOutcome::Failed(error) => {
+            log::warn!("job {} {what}: failed after {elapsed:.1} s: {error}", job.0)
+        }
+        other => log::info!("job {} {what}: {other:?} after {elapsed:.1} s", job.0),
+    }
     shared.finish(job, outcome);
 }
 
 fn acquire<S: Session>(session: &mut S, observer: &mut JobObserver) -> JobResult {
     let (_, settings) = read_state(session);
+    log_settings("acquiring", &settings);
     let frames = session.acquire(observer)?;
+    for (i, frame) in frames.iter().enumerate() {
+        log::info!(
+            "frame {i}: {:?}, {} px x {:?} lines, {} bytes/line, depth {}, {} bytes",
+            frame.params.format,
+            frame.params.pixels_per_line,
+            frame.params.lines,
+            frame.params.bytes_per_line,
+            frame.params.depth,
+            frame.data.len(),
+        );
+    }
     let decoded = decode(&frames)?;
+    // The extractor places the raster at `area`; a size mismatch shifts or
+    // drops crops, so log what the area predicts next to what arrived.
+    let expected = settings
+        .area
+        .zip(settings.resolution)
+        .map(|(a, dpi)| {
+            let px = |mm: f64| mm / 25.4 * dpi;
+            format!("{:.1} x {:.1}", px(a.width), px(a.height))
+        })
+        .unwrap_or_else(|| "unknown".into());
+    log::info!(
+        "decoded {} x {} px, {} channel(s); area predicts {expected} px",
+        decoded.width,
+        decoded.height,
+        decoded.channels,
+    );
     Ok(ScanImage {
         width: decoded.width,
         height: decoded.height,
@@ -415,7 +521,13 @@ fn capture<S: Session>(
         let geometry = capabilities
             .geometry
             .ok_or_else(|| ScanError::Unsupported("scan area".into()))?;
-        set_area(session, geometry.clamp(area))?;
+        let clamped = geometry.clamp(area);
+        if clamped == area {
+            log::info!("capture area {area}");
+        } else {
+            log::info!("capture area {area}, clamped to the source: {clamped}");
+        }
+        set_area(session, clamped)?;
     }
     acquire(session, observer)
 }
@@ -442,6 +554,7 @@ fn preview<S: Session>(session: &mut S, observer: &mut JobObserver, dpi: Preview
         .collect();
     let result = prepare_preview(session, dpi).and_then(|()| acquire(session, observer));
     if let Err(error) = restore(session, &snapshot) {
+        log::warn!("could not restore the settings after the preview: {error}");
         observer.shared.emit(Event::Error {
             context: "Could not restore the settings after the preview".into(),
             error,

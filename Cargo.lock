@@ -3765,6 +3765,7 @@ dependencies = [
  "image",
  "jpeg-encoder",
  "libsane",
+ "log",
  "png",
  "rfd",
  "serde",
