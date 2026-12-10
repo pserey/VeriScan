@@ -403,8 +403,6 @@ fn sub_crop_ui_film_strip_one_scan_three_items() {
     };
 
     // Draw the main crop over most of the strip.
-    h.get_by_label("Draw crop").click();
-    h.step();
     drag(&mut h, (6.0, 8.0), (30.0, 150.0));
     let main = h.state().workspace().crop_area().expect("main crop");
     assert!(
@@ -416,6 +414,17 @@ fn sub_crop_ui_film_strip_one_scan_three_items() {
         CropTool::Select,
         "back to selection"
     );
+
+    // Inside a main crop smaller than the scan area, a drag moves it.
+    drag(&mut h, (15.0, 60.0), (17.0, 61.0));
+    let moved = h.state().workspace().crop_area().expect("main crop");
+    assert!(
+        (moved.x - main.x - 2.0).abs() < 0.5
+            && (moved.y - main.y - 1.0).abs() < 0.5
+            && (moved.width - main.width).abs() < 1e-6,
+        "{moved:?}"
+    );
+    drag(&mut h, (17.0, 61.0), (15.0, 60.0));
 
     // Three frames of different sizes with gaps.
     for (from, to) in [

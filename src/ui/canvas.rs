@@ -893,7 +893,7 @@ fn crop_interaction(
         } else if let Some(handle) = handle_at(view, crops, crops.selected_local(), pointer) {
             Some(cursor_for(handle))
         } else {
-            crops.pick(x, y).map(|_| CursorIcon::Move)
+            crops.moved_by_drag(x, y, bounds).map(|_| CursorIcon::Move)
         };
         if let Some(icon) = icon {
             ui.ctx().set_cursor_icon(icon);
@@ -932,7 +932,6 @@ fn crop_interaction(
             Some(DragKind::Pan)
         } else {
             match (ws.crop_tool, &crops) {
-                (CropTool::DrawCrop, _) => inside_bounds.then_some(DragKind::Draw),
                 (CropTool::AddSubCrop, Some(crops)) => Some(DragKind::AddSub {
                     anchor: crops.to_local(start_mm.0, start_mm.1),
                 }),
@@ -951,7 +950,7 @@ fn crop_interaction(
                             Selected::Sub(id) => DragKind::ResizeSub(id, handle),
                         })
                     } else {
-                        match crops.pick(start_mm.0, start_mm.1) {
+                        match crops.moved_by_drag(start_mm.0, start_mm.1, bounds) {
                             Some(Selected::Sub(id)) => {
                                 ws.select_crop(Selected::Sub(id));
                                 Some(DragKind::MoveSub(id))
@@ -1045,12 +1044,10 @@ fn crop_interaction(
                 ws.add_sub_crop(rect);
             }
         }
-        if ws.crop_tool != CropTool::Select
-            && matches!(
-                state.drag.as_ref().map(|d| &d.kind),
-                Some(DragKind::Draw | DragKind::AddSub { .. })
-            )
-        {
+        if matches!(
+            state.drag.as_ref().map(|d| &d.kind),
+            Some(DragKind::AddSub { .. })
+        ) {
             ws.crop_tool = CropTool::Select;
         }
         state.drag = None;

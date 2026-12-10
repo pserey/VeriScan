@@ -396,6 +396,27 @@ impl CropSet {
             .or_else(|| inside(&self.local_bounds()).then_some(Selected::Main))
     }
 
+    /// Whether the main crop is straight and covers the whole source, as it
+    /// does after the first preview.
+    pub fn covers(&self, source: Area) -> bool {
+        const TOLERANCE_MM: f64 = 0.01;
+        !self.is_rotated()
+            && self.main.x <= source.x + TOLERANCE_MM
+            && self.main.y <= source.y + TOLERANCE_MM
+            && self.main.x + self.main.width >= source.x + source.width - TOLERANCE_MM
+            && self.main.y + self.main.height >= source.y + source.height - TOLERANCE_MM
+    }
+
+    /// The crop that a drag starting at a source point moves. A sub-crop
+    /// always moves; the main crop moves only once it no longer covers the
+    /// whole source, so dragging inside a full-area crop draws a new one.
+    pub fn moved_by_drag(&self, x: f64, y: f64, source: Area) -> Option<Selected> {
+        match self.pick(x, y) {
+            Some(Selected::Main) if self.covers(source) => None,
+            picked => picked,
+        }
+    }
+
     /// The local rectangles to extract, in creation order: the sub-crops, or
     /// the whole main crop when there are none.
     pub fn outputs(&self) -> Vec<Area> {
@@ -453,6 +474,24 @@ mod tests {
         set.add_sub(area(5.0, 55.0, 34.0, 30.0));
         set.selected = Selected::Main;
         set
+    }
+
+    #[test]
+    fn a_drag_inside_a_full_area_crop_draws_and_inside_a_smaller_one_moves() {
+        let mut set = CropSet::new(FILM);
+        assert!(set.covers(FILM));
+        assert_eq!(set.moved_by_drag(100.0, 100.0, FILM), None);
+        let id = set.add_sub(area(10.0, 10.0, 30.0, 30.0));
+        assert_eq!(set.moved_by_drag(20.0, 20.0, FILM), Some(Selected::Sub(id)));
+
+        set.rotate_to(5.0, FILM);
+        assert!(!set.covers(FILM));
+        assert_eq!(set.moved_by_drag(100.0, 130.0, FILM), Some(Selected::Main));
+
+        let set = strip();
+        assert!(!set.covers(FILM));
+        assert_eq!(set.moved_by_drag(50.0, 140.0, FILM), Some(Selected::Main));
+        assert_eq!(set.moved_by_drag(150.0, 140.0, FILM), None);
     }
 
     #[test]

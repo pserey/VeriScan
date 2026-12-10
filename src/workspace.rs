@@ -263,11 +263,10 @@ enum ExportMessage {
 /// What a primary drag on the preview does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CropTool {
-    /// Select, move, resize, and rotate existing crops.
+    /// Select, move, resize, and rotate existing crops, or draw a new main
+    /// crop where a drag moves none.
     #[default]
     Select,
-    /// Draw a new main crop, then return to Select.
-    DrawCrop,
     /// Draw a sub-crop inside the main crop, then return to Select.
     AddSubCrop,
 }

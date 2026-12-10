@@ -342,8 +342,6 @@ fn live_film_main_crop_sub_crops_one_pass() {
     // Draw them through the canvas and Crop pane, as a user would.
     h.get_by_label("Crop").click();
     h.step();
-    h.get_by_label("Draw crop").click();
-    h.step();
     let view = h.state().canvas_viewport().unwrap();
     drag(
         &mut h,

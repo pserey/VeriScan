@@ -452,13 +452,6 @@ fn sub_crop_tools(ui: &mut Ui, ws: &mut Workspace) {
     section(ui, "Crops", |ui| {
         let ready = ws.preview.is_some();
         ui.horizontal(|ui| {
-            let draw = ui.add_enabled(
-                ready,
-                egui::Button::selectable(ws.crop_tool == CropTool::DrawCrop, "Draw crop"),
-            );
-            if draw.clicked() {
-                ws.crop_tool = toggle(ws.crop_tool, CropTool::DrawCrop);
-            }
             let add = ui.add_enabled(
                 ready && ws.crop.is_some(),
                 egui::Button::selectable(ws.crop_tool == CropTool::AddSubCrop, "Add sub-crop"),
@@ -473,13 +466,18 @@ fn sub_crop_tools(ui: &mut Ui, ws: &mut Workspace) {
         }
         let count = ws.crop.as_ref().map_or(0, |c| c.subs.len());
         let text = match (ws.crop_tool, count) {
-            (CropTool::DrawCrop, _) => "Drag on the preview to draw the main crop.".to_owned(),
             (CropTool::AddSubCrop, _) => "Drag inside the main crop to add a sub-crop.".to_owned(),
             (_, 0) => "No sub-crops: Scan captures the main crop as one image.".to_owned(),
             (_, 1) => "1 sub-crop: Scan produces one image.".to_owned(),
             (_, n) => format!("{n} sub-crops: one Scan produces {n} images, in order."),
         };
         ui.label(RichText::new(text).color(tokens().text));
+        if ws.crop_tool == CropTool::Select {
+            hint(
+                ui,
+                "Drag on the preview to draw the main crop. Drag inside a smaller main crop to move it.",
+            );
+        }
     });
 }
 
