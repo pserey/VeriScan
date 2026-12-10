@@ -593,11 +593,18 @@ fn post_crop_interaction(
         } else if let Some(handle) = handle_at(view, &crops, local, pointer) {
             cursor_for(handle)
         } else if crops.pick(x, y).is_some() {
-            CursorIcon::Move
+            CursorIcon::Grab
         } else {
             CursorIcon::Crosshair
         };
         ui.ctx().set_cursor_icon(icon);
+    }
+    if state
+        .drag
+        .as_ref()
+        .is_some_and(|d| matches!(d.kind, DragKind::ItemMove))
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     }
 
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
@@ -893,13 +900,21 @@ fn crop_interaction(
         } else if let Some(handle) = handle_at(view, crops, crops.selected_local(), pointer) {
             Some(cursor_for(handle))
         } else {
-            crops.moved_by_drag(x, y, bounds).map(|_| CursorIcon::Move)
+            crops.moved_by_drag(x, y, bounds).map(|_| CursorIcon::Grab)
         };
         if let Some(icon) = icon {
             ui.ctx().set_cursor_icon(icon);
         }
     } else if editable && ws.crop_tool != CropTool::Select && response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+    }
+    // A move keeps the closed hand even when the pointer leaves the crop.
+    if state
+        .drag
+        .as_ref()
+        .is_some_and(|d| matches!(d.kind, DragKind::MoveMain | DragKind::MoveSub(_)))
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     }
 
     // A plain click selects the crop under the pointer.

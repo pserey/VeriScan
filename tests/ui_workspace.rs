@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Key, Modifiers, Role, Vec2};
+use eframe::egui::{self, CursorIcon, Key, Modifiers, Role, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use veriscan::crop::Handle;
@@ -425,6 +425,16 @@ fn sub_crop_ui_film_strip_one_scan_three_items() {
         "{moved:?}"
     );
     drag(&mut h, (17.0, 61.0), (15.0, 60.0));
+
+    // An open hand where a drag moves the crop, none where it draws.
+    let cursor = |h: &mut Harness<'_, VeriScanApp>, at: (f64, f64)| {
+        let view = h.state().canvas_viewport().expect("canvas");
+        h.hover_at(view.to_screen(at.0, at.1));
+        h.step();
+        h.output().platform_output.cursor_icon
+    };
+    assert_eq!(cursor(&mut h, (15.0, 60.0)), CursorIcon::Grab);
+    assert_ne!(cursor(&mut h, (2.0, 60.0)), CursorIcon::Grab);
 
     // Three frames of different sizes with gaps.
     for (from, to) in [
