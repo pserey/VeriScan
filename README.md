@@ -23,22 +23,23 @@ After a scan, rotate (`[` and `]`), flip, or re-crop each item without scanning 
 
 ## Run on Linux
 
-Download the x86_64 AppImage from the [latest release](https://github.com/pserey/VeriScan/releases/latest) and [install SANE](#set-up-your-scanner). The AppImage uses your system's SANE runtime, scanner backends, and configuration. You don't need Rust to run it.
-
-To verify the download, save the matching `.sha256` file in the same directory as the AppImage. Open a terminal in that directory and run the following command, replacing `0.1.2` with the version you downloaded:
+[Install SANE](#set-up-your-scanner), then run this command to install VeriScan on any x86_64 Linux distribution:
 
 ```sh
-sha256sum -c VeriScan-0.1.2-x86_64.AppImage.sha256
+curl -fsSL https://raw.githubusercontent.com/pserey/VeriScan/main/install.sh | sh
 ```
 
-Make the AppImage executable and launch it:
+The script downloads the AppImage from the [latest release](https://github.com/pserey/VeriScan/releases/latest), checks its SHA-256 checksum, and installs it to `~/.local/opt/veriscan`. It links the AppImage as `~/.local/bin/veriscan` and adds VeriScan to your app launcher. It needs no root access, and you don't need Rust to run VeriScan. The AppImage uses your system's SANE runtime, scanner backends, and configuration.
+
+Run the same command again to update. To install a specific release, set `VERISCAN_VERSION`, for example `curl -fsSL ... | VERISCAN_VERSION=0.1.3 sh`.
+
+To uninstall VeriScan:
 
 ```sh
-chmod +x VeriScan-0.1.2-x86_64.AppImage
-./VeriScan-0.1.2-x86_64.AppImage
+curl -fsSL https://raw.githubusercontent.com/pserey/VeriScan/main/install.sh | sh -s -- --uninstall
 ```
 
-If FUSE is unavailable, add `--appimage-extract-and-run` to the launch command.
+If FUSE is unavailable, launch VeriScan with `veriscan --appimage-extract-and-run`.
 
 ## Build from source
 
