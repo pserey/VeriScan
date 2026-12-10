@@ -11,7 +11,7 @@ use eframe::egui::{
 use super::canvas::{self, CanvasState, Textures};
 use super::components::{ButtonState, action_button, focus_ring, format_bytes, job_status};
 use super::inspector::{self, InspectorState, PaneId};
-use super::theme::{self, CANVAS_MIN, INSPECTOR_MAX, INSPECTOR_MIN, INSPECTOR_WIDTH, tokens};
+use super::theme::{self, CANVAS_MIN, INSPECTOR_MIN, INSPECTOR_WIDTH, tokens};
 use crate::workspace::{Action, NoticeLevel, View, Workspace};
 
 /// How often to repaint while a job runs, so elapsed time keeps moving even
@@ -207,7 +207,8 @@ impl eframe::App for VeriScanApp {
             }
         }
 
-        let narrow = ui.available_width() < CANVAS_MIN + INSPECTOR_MIN;
+        let total = ui.available_width();
+        let narrow = total < CANVAS_MIN + INSPECTOR_MIN;
         let inspector_frame = Frame::NONE.fill(t.panel).inner_margin(Margin::same(14));
         if narrow {
             let height = (ui.available_height() * 0.45).max(160.0);
@@ -223,7 +224,7 @@ impl eframe::App for VeriScanApp {
                 .frame(inspector_frame)
                 .resizable(true)
                 .default_size(INSPECTOR_WIDTH)
-                .size_range(INSPECTOR_MIN..=INSPECTOR_MAX)
+                .size_range(INSPECTOR_MIN..=theme::inspector_max(total))
                 .show(ui, |ui| {
                     inspector::show(ui, &mut self.ws, &mut self.inspector)
                 });

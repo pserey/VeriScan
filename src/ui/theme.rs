@@ -56,8 +56,14 @@ pub const REGION_GAP: f32 = 24.0;
 pub const FOCUS_WIDTH: f32 = 2.0;
 pub const INSPECTOR_WIDTH: f32 = 332.0;
 pub const INSPECTOR_MIN: f32 = 272.0;
-pub const INSPECTOR_MAX: f32 = 360.0;
 pub const CANVAS_MIN: f32 = 400.0;
+
+/// The widest the inspector may grow in a window of `total` width: as wide as
+/// leaves the canvas its minimum, and never narrower than the inspector's own
+/// minimum.
+pub fn inspector_max(total: f32) -> f32 {
+    (total - CANVAS_MIN).max(INSPECTOR_MIN)
+}
 
 pub fn body() -> FontId {
     FontId::new(14.0, FontFamily::Proportional)
@@ -130,4 +136,16 @@ pub fn apply(ctx: &egui::Context) {
             state.expansion = 0.0;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspector_grows_until_the_canvas_reaches_its_minimum() {
+        assert_eq!(inspector_max(1600.0), 1200.0);
+        assert_eq!(inspector_max(CANVAS_MIN + INSPECTOR_MIN), INSPECTOR_MIN);
+        assert_eq!(inspector_max(500.0), INSPECTOR_MIN);
+    }
 }
