@@ -93,6 +93,11 @@ pub struct Notice {
     pub text: String,
 }
 
+/// Raster pixels requested on each side of a Scan that is cut afterwards.
+/// Backends may deliver fewer pixels per line than the area predicts: the
+/// genesys G4050 rounds the line down to a multiple of 16 (issue #1).
+const CUT_MARGIN_PX: f64 = 32.0;
+
 /// The open scanner with its latest capabilities and settings.
 #[derive(Debug, Clone)]
 pub struct OpenDevice {
@@ -327,11 +332,13 @@ pub struct Workspace {
     export_results: Option<Receiver<ExportMessage>>,
     /// The crop set of the running Scan, when its output needs extraction.
     scan_crops: Option<CropSet>,
-    extraction: Option<Receiver<Result<Extracted, extract::ExtractError>>>,
+    extraction: Option<Receiver<Result<Extracted, ExtractFailure>>>,
 }
 
 /// Images cut from one pass, each with the frame a later crop can reach.
 type Extracted = Vec<(ScanImage, Option<(Arc<ScanImage>, PixelRect)>)>;
+/// A failed cut gives back the uncut acquisition, so the scan is kept.
+type ExtractFailure = (extract::ExtractError, Arc<ScanImage>);
 
 impl Workspace {
     /// Creates the workspace and starts discovery.
@@ -454,6 +461,31 @@ impl Workspace {
 
     pub fn bounds(&self) -> Option<Area> {
         self.device.as_ref().and_then(OpenDevice::bounds)
+    }
+
+    /// The area to request for the next Scan: [`Self::scan_area`], plus
+    /// [`CUT_MARGIN_PX`] on each side inside the source when the result is
+    /// cut afterwards.
+    fn capture_area(&self) -> Option<Area> {
+        let area = self.scan_area()?;
+        let dpi = self.device.as_ref().and_then(|d| d.settings.resolution);
+        let (Some(_), Some(bounds), Some(dpi)) = (&self.scan_crops, self.bounds(), dpi) else {
+            return Some(area);
+        };
+        if dpi <= 0.0 {
+            return Some(area);
+        }
+        let margin = CUT_MARGIN_PX * 25.4 / dpi;
+        let x0 = (area.x - margin).max(bounds.x);
+        let y0 = (area.y - margin).max(bounds.y);
+        let x1 = (area.x + area.width + margin).min(bounds.x + bounds.width);
+        let y1 = (area.y + area.height + margin).min(bounds.y + bounds.height);
+        Some(Area {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
     }
 
     /// The area the next Scan acquires.
@@ -713,18 +745,19 @@ impl Workspace {
         }
         // One acquisition of the main crop's bounds; sub-crops are cut from it.
         self.scan_crops = self.crop.clone().filter(CropSet::needs_extraction);
+        let area = self.capture_area();
+        let acquiring = area.map_or_else(|| "the current area".into(), |a| a.to_string());
         if let Some(crops) = &self.crop {
             log::info!(
-                "scan requested: main crop {}, angle {}°, {} sub-crop(s), acquiring {}",
+                "scan requested: main crop {}, angle {}°, {} sub-crop(s), acquiring {acquiring}",
                 crops.main,
                 crops.angle,
                 crops.subs.len(),
-                crops.bounds(),
             );
         } else {
-            log::info!("scan requested: no crop");
+            log::info!("scan requested: no crop, acquiring {acquiring}");
         }
-        let job = self.scanner.capture(self.scan_area());
+        let job = self.scanner.capture(area);
         self.job = Some(JobStatus::new(
             Action::Scan,
             Some(job),
@@ -1658,8 +1691,7 @@ impl Workspace {
         let (tx, rx) = mpsc::channel();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let result = extract_with_frames(&raster, &crops);
-            drop(raster);
+            let result = extract_with_frames(&raster, &crops).map_err(|error| (error, raster));
             let _ = tx.send(result);
             if let Some(waker) = waker {
                 waker();
@@ -1672,7 +1704,8 @@ impl Workspace {
         }
     }
 
-    /// Appends every extracted image at once, or nothing on failure.
+    /// Appends every extracted image at once, or only the uncut scan on
+    /// failure.
     fn poll_extraction(&mut self) {
         let Some(rx) = &self.extraction else { return };
         let Ok(result) = rx.try_recv() else { return };
@@ -1686,11 +1719,12 @@ impl Workspace {
                     self.push_capture(Arc::new(image), frame);
                 }
             }
-            Err(error) => {
-                log::error!("could not cut the sub-crops: {error}");
+            Err((error, raster)) => {
+                log::error!("could not cut the scan, keeping it uncut: {error}");
+                self.push_capture(raster, None);
                 self.notice = Some(Notice {
-                    level: NoticeLevel::Error,
-                    text: format!("Could not cut the sub-crops: {error}. Nothing was added."),
+                    level: NoticeLevel::Warning,
+                    text: format!("Could not cut the scan: {error}. Added the uncut scan instead."),
                 });
             }
         }
@@ -2045,9 +2079,22 @@ mod tests {
             before + 1,
             "exactly one capture request"
         );
-        let area = acquisitions.last().unwrap().area;
-        assert!((area.x - expected_bounds.x).abs() < 1e-6);
-        assert!((area.width - expected_bounds.width).abs() < 1e-6);
+        // The crop's bounds plus at most the cut margin on each side.
+        let last = acquisitions.last().unwrap();
+        let (area, b) = (last.area, expected_bounds);
+        let margin = CUT_MARGIN_PX * 25.4 / last.dpi + 1e-6;
+        assert!(area.x <= b.x && b.x - area.x <= margin, "{area} vs {b}");
+        assert!(area.y <= b.y && b.y - area.y <= margin, "{area} vs {b}");
+        let (right, b_right) = (area.x + area.width, b.x + b.width);
+        let (bottom, b_bottom) = (area.y + area.height, b.y + b.height);
+        assert!(
+            right >= b_right && right - b_right <= margin,
+            "{area} vs {b}"
+        );
+        assert!(
+            bottom >= b_bottom && bottom - b_bottom <= margin,
+            "{area} vs {b}"
+        );
         assert_eq!(ws.session.len(), 3);
         let dpi = ws.session[0].image.dpi;
         let px = |mm: f64| (mm / 25.4 * dpi).round() as u32;
@@ -2117,7 +2164,7 @@ mod tests {
     }
 
     #[test]
-    fn sub_crop_workspace_extraction_error_appends_nothing() {
+    fn sub_crop_workspace_extraction_error_keeps_the_uncut_scan() {
         let (mut ws, _) = opened();
         film_preview(&mut ws);
         ws.set_crop(Area {
@@ -2161,14 +2208,46 @@ mod tests {
         ));
         ws.start_extraction(Arc::new(raster), crops);
         pump(&mut ws, |ws| !ws.is_busy());
-        assert!(ws.session.is_empty(), "no partial append");
+        assert_eq!(
+            ws.session.len(),
+            1,
+            "only the uncut scan, no partial append"
+        );
+        let kept = &ws.session[0].image;
+        assert_eq!((kept.width, kept.height), (100, 100));
         let notice = ws.notice.clone().unwrap();
-        assert_eq!(notice.level, NoticeLevel::Error);
+        assert_eq!(notice.level, NoticeLevel::Warning);
+        assert!(notice.text.contains("uncut scan"), "{}", notice.text);
         assert!(
             notice.text.contains("sub-crop 1") || notice.text.contains("sub-crop 2"),
             "{}",
             notice.text
         );
+    }
+
+    /// Issue #1: a backend that delivers fewer pixels per line than the
+    /// area predicts must not break the cut of a rotated main crop.
+    #[test]
+    fn rotated_crop_is_cut_when_the_backend_trims_lines() {
+        let (mut ws, control) = opened();
+        film_preview(&mut ws);
+        control.behaviour().align_pixels_per_line = 16;
+        // 30 mm is 709 px at 600 dpi; the backend delivers 704.
+        ws.set_crop(Area {
+            x: 2.0,
+            y: 30.0,
+            width: 30.0,
+            height: 35.4,
+        });
+        ws.edit_crop(|crops, bounds| crops.rotate_to(0.3, bounds));
+        assert!(ws.request_scan());
+        pump(&mut ws, |ws| !ws.is_busy());
+        assert_eq!(ws.session.len(), 1, "{:?}", ws.notice);
+        assert!(ws.notice.is_none(), "{:?}", ws.notice);
+        let image = &ws.session[0].image;
+        let dpi = image.dpi;
+        let px = |mm: f64| (mm / 25.4 * dpi).round() as u32;
+        assert_eq!((image.width, image.height), (px(30.0), px(35.4)));
     }
 
     fn scratch(name: &str) -> PathBuf {

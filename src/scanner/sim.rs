@@ -79,6 +79,10 @@ pub struct SimBehaviour {
     pub reject_option: Option<String>,
     /// Blocks inside a `calibrate` press.
     pub calibrate_delay: Duration,
+    /// Rounds the delivered line width down to a multiple of this many
+    /// pixels without changing the reported area, as genesys does; 0 or 1
+    /// delivers the exact width.
+    pub align_pixels_per_line: usize,
 }
 
 /// What the simulator saw at each start.
@@ -250,7 +254,11 @@ impl SimSession {
             area,
         };
         let px = |mm: f64| ((mm / 25.4 * dpi).round() as usize).max(1);
-        let (width, height) = (px(area.width), px(area.height));
+        let (mut width, height) = (px(area.width), px(area.height));
+        let align = behaviour.align_pixels_per_line;
+        if align > 1 && width >= align {
+            width -= width % align;
+        }
         let bytes = (depth / 8) as usize;
         let colour = mode == "Color";
         let lines = (!behaviour.unknown_lines).then_some(height);
