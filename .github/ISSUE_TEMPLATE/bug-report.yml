@@ -1,0 +1,76 @@
+name: Bug report
+description: Something in VeriScan is broken or does not work as described.
+title: "bug: "
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Describe what went wrong. Paste any error message shown by VeriScan.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: Describe what you expected VeriScan to do instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the steps that lead to the problem, starting from opening VeriScan.
+      placeholder: |
+        1. Preview the scan bed at 300 dpi.
+        2. Rotate the main crop.
+        3. Select Scan.
+    validations:
+      required: true
+  - type: dropdown
+    id: reproducible
+    attributes:
+      label: Does it happen again?
+      options:
+        - Every time
+        - Sometimes
+        - It happened once
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: VeriScan version
+      description: The version is part of the AppImage file name. For a source build, give the commit.
+      placeholder: "0.1.3"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How you run VeriScan
+      options:
+        - AppImage
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: scanner
+    attributes:
+      label: Scanner
+      description: The scanner model and its SANE backend. Run `scanimage -L` to see both. Leave empty if the problem does not involve the scanner.
+      placeholder: "HP Scanjet G4050 (hp5590)"
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution
+      placeholder: "Arch Linux"
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or files
+      description: Drag images, scans or logs here if they show the problem.

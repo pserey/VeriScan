@@ -1,0 +1,39 @@
+name: Interface feedback
+description: Something in VeriScan works, but is confusing, cluttered or uncomfortable to use.
+title: "feedback: "
+labels: [feedback]
+body:
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: Drag screenshots of the part of the interface you mean. Mark the area if it helps.
+    validations:
+      required: true
+  - type: textarea
+    id: what-you-tried
+    attributes:
+      label: What you were trying to do
+      description: Describe the task you had in mind, for example "straighten a photo and export it as JPEG".
+    validations:
+      required: true
+  - type: textarea
+    id: opinion
+    attributes:
+      label: What feels wrong
+      description: Describe what was confusing, slow or uncomfortable, and why.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Your take
+      description: Describe how you would like it to work. Mention other software that does it well, if any.
+  - type: input
+    id: version
+    attributes:
+      label: VeriScan version
+      description: The version is part of the AppImage file name. For a source build, give the commit.
+      placeholder: "0.1.3"
+    validations:
+      required: true

@@ -1,0 +1,29 @@
+name: Feature request
+description: Something VeriScan does not do yet, or something that should work differently.
+title: "feature: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: Describe the task or problem, for example "scan a whole roll of 35 mm film without marking each frame".
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How you do it today
+      description: Describe how you work around it now, in VeriScan or other software. Write "I can't" if there is no way.
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: Describe the feature or the change. Mention other software that does it well, if any.
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or sketches
+      description: Drag images here if they help explain the idea.
