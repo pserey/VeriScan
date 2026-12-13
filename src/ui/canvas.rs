@@ -4,15 +4,15 @@
 use std::collections::HashMap;
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, EventFilter, Key, Layout, Modifiers, Rect,
-    RichText, Role, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
-    WidgetInfo,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, EventFilter, Key, Layout, Modifiers,
+    Rect, RichText, Role, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    Vec2, WidgetInfo,
 };
 
-use super::components::{ButtonState, action_button, focus_ring, hint};
+use super::components::{ButtonState, action_button, focus_ring, hairline_divider, hint};
 use super::display::{DISPLAY_MAX_SIDE, THUMBNAIL_MAX_SIDE, adjusted_image};
-use super::icons::{Icon, IconButton};
-use super::theme::{self, tokens};
+use super::icons::{Icon, IconButton, IconTextButton};
+use super::theme::{self, RADIUS, RADIUS_LG, RADIUS_SM, tokens};
 use crate::crop::{self, HANDLE_HIT, Handle, Viewport};
 use crate::crop_set::{CropSet, Selected};
 use crate::edit::PixelRect;
@@ -336,11 +336,16 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
             image.dpi,
             image.bits_per_channel() * u32::from(image.channels)
         );
-        let galley = painter.layout_no_wrap(caption, theme::small(), tokens().text);
+        let caption_text = Color32::from_rgb(0xF5, 0xF6, 0xF8);
+        let galley = painter.layout_no_wrap(caption, theme::small(), caption_text);
         let pos = rect.left_top() + Vec2::new(12.0, 10.0);
         let bg = Rect::from_min_size(pos, galley.size()).expand2(Vec2::new(6.0, 3.0));
-        painter.rect_filled(bg, 3.0, tokens().window.gamma_multiply(0.9));
-        painter.galley(pos, galley, tokens().text);
+        painter.rect_filled(
+            bg,
+            CornerRadius::same(RADIUS_SM),
+            Color32::from_rgba_unmultiplied(13, 14, 16, 224),
+        );
+        painter.galley(pos, galley, caption_text);
     }
 
     if response.has_focus() {
@@ -391,32 +396,17 @@ fn draw_live(ui: &mut Ui, canvas: Rect, textures: &mut Textures, image: &LiveIma
 }
 
 fn toolbar(ui: &mut Ui, ws: &mut Workspace, state: &mut CanvasState) {
-    egui::Frame::NONE
-        .fill(tokens().window)
+    let t = tokens();
+    let bar = egui::Frame::NONE
+        .fill(t.window)
         .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let live = ws.live_image.as_ref().map(|image| image.view);
                 let view = live.unwrap_or(ws.view);
-                if ui
-                    .add_enabled(
-                        live.is_none(),
-                        egui::Button::selectable(view == View::Preview, "Preview"),
-                    )
-                    .on_hover_text("The next capture")
-                    .clicked()
-                {
-                    ws.view = View::Preview;
-                }
-                let captured = ui.add_enabled(
-                    live.is_none() && !ws.session.is_empty(),
-                    egui::Button::selectable(view == View::Captured, "Captured"),
-                );
-                if captured.clicked() {
-                    ws.view = View::Captured;
-                }
+                view_switch(ui, ws, live, view);
                 if live.is_none() && view == View::Captured {
-                    ui.separator();
+                    hairline_divider(ui);
                     item_tools(ui, ws);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -441,12 +431,114 @@ fn toolbar(ui: &mut Ui, ws: &mut Workspace, state: &mut CanvasState) {
                         ui.label(
                             RichText::new(format!("{:.0}%", zoom / actual * 100.0))
                                 .font(theme::mono())
-                                .color(tokens().muted_text),
+                                .color(t.muted_text),
                         );
                     }
                 });
             });
         });
+    let rect = bar.response.rect;
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left(), rect.bottom()),
+            egui::pos2(rect.right(), rect.bottom()),
+        ],
+        Stroke::new(1.0, t.divider),
+    );
+}
+
+fn view_switch(ui: &mut Ui, ws: &mut Workspace, live: Option<View>, view: View) {
+    let t = tokens();
+    egui::Frame::NONE
+        .fill(t.matte)
+        .stroke(Stroke::new(1.0, t.divider))
+        .corner_radius(CornerRadius::same(RADIUS_LG))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if view_segment(
+                    ui,
+                    "Preview",
+                    view == View::Preview,
+                    live.is_none(),
+                    Some("The next capture"),
+                )
+                .clicked()
+                {
+                    ws.view = View::Preview;
+                }
+                if view_segment(
+                    ui,
+                    "Captured",
+                    view == View::Captured,
+                    live.is_none() && !ws.session.is_empty(),
+                    None,
+                )
+                .clicked()
+                {
+                    ws.view = View::Captured;
+                }
+            });
+        });
+}
+
+fn view_segment(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    tooltip: Option<&str>,
+) -> egui::Response {
+    let t = tokens();
+    let font = theme::button();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), t.text);
+    let size = Vec2::new(galley.size().x + 24.0, 28.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, active, label));
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && response.hovered();
+        let (fill, outline, fg) = if active {
+            (
+                t.field_hover,
+                Some(t.control_outline),
+                if enabled { t.text } else { t.subtle_text },
+            )
+        } else if !enabled {
+            (Color32::TRANSPARENT, None, t.subtle_text)
+        } else if hovered {
+            (t.field, None, t.text)
+        } else {
+            (Color32::TRANSPARENT, None, t.muted_text)
+        };
+        let painter = ui.painter();
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(RADIUS), fill);
+        }
+        if let Some(outline) = outline {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(RADIUS),
+                Stroke::new(1.0, outline),
+                StrokeKind::Inside,
+            );
+        }
+        painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+        if response.has_focus() {
+            focus_ring(ui, rect);
+        }
+    }
+    match tooltip {
+        Some(tip) => response.on_hover_text(tip),
+        None => response,
+    }
 }
 
 /// Rotate and crop the shown item, or finish its crop edit.
@@ -464,8 +556,7 @@ fn item_tools(ui: &mut Ui, ws: &mut Workspace) {
             ws.cancel_post_crop();
         }
         if ui
-            .button("Reset")
-            .on_hover_text("Back to the captured crop")
+            .add(IconTextButton::new(Icon::Reset, "Reset").tooltip("Back to the captured crop"))
             .clicked()
         {
             ws.reset_post_crop_draft();
@@ -693,13 +784,12 @@ fn post_crop_interaction(
     shade_outside(&painter, view, &crops, bounds, texture, 150);
     let corners = polygon(view, crops.corners());
     let fits = post.fits();
-    let colour = if fits { t.accent } else { t.error };
+    let under = Stroke::new(3.0, t.reticle_casing);
+    let colour = if fits { t.reticle_active } else { t.error };
+    outline(&painter, &corners, under, false);
     outline(&painter, &corners, Stroke::new(1.5, colour), false);
     paint_handles(&painter, view, &crops, crops.local_bounds());
-    let (knob, top) = rotation_handle(view, &crops);
-    painter.line_segment([top, knob], Stroke::new(1.5, t.accent));
-    painter.circle_filled(knob, 5.5, t.accent);
-    painter.circle_stroke(knob, 5.5, Stroke::new(1.0, t.on_accent));
+    paint_rotation_handle(&painter, view, &crops);
 
     let shown = post.shown_draft();
     let angle = if crops.is_rotated() {
@@ -716,11 +806,16 @@ fn post_crop_interaction(
         "Crop · {} × {} px{angle} · {hint}",
         shown.width, shown.height
     );
-    let galley = painter.layout_no_wrap(caption, theme::small(), t.text);
+    let caption_text = Color32::from_rgb(0xF5, 0xF6, 0xF8);
+    let galley = painter.layout_no_wrap(caption, theme::small(), caption_text);
     let pos = view.canvas.left_top() + Vec2::new(12.0, 10.0);
     let bg = Rect::from_min_size(pos, galley.size()).expand2(Vec2::new(6.0, 3.0));
-    painter.rect_filled(bg, 3.0, t.window.gamma_multiply(0.9));
-    painter.galley(pos, galley, t.text);
+    painter.rect_filled(
+        bg,
+        CornerRadius::same(RADIUS_SM),
+        Color32::from_rgba_unmultiplied(13, 14, 16, 224),
+    );
+    painter.galley(pos, galley, caption_text);
 }
 
 fn empty_state(ui: &mut Ui, ws: &mut Workspace, rect: Rect) {
@@ -1114,7 +1209,7 @@ fn label(
     let galley = painter.layout_no_wrap(text, theme::small(), colour);
     let pos = egui::pos2(at.x, (at.y - galley.size().y - 6.0).max(clip.top() + 2.0));
     let bg = Rect::from_min_size(pos, galley.size() + Vec2::new(8.0, 2.0));
-    painter.rect_filled(bg, 2.0, fill);
+    painter.rect_filled(bg, CornerRadius::same(RADIUS_SM), fill);
     painter.galley(pos + Vec2::new(4.0, 1.0), galley, colour);
 }
 
@@ -1123,14 +1218,23 @@ fn paint_handles(painter: &egui::Painter, view: &Viewport, crops: &CropSet, loca
     for handle in Handle::ALL {
         let (u, v) = handle.position(local);
         let r = Rect::from_center_size(screen_of(view, crops, u, v), Vec2::splat(8.0));
-        painter.rect_filled(r, CornerRadius::ZERO, t.accent);
+        painter.rect_filled(r, CornerRadius::ZERO, t.reticle_active);
         painter.rect_stroke(
             r,
             CornerRadius::ZERO,
-            Stroke::new(1.0, t.on_accent),
+            Stroke::new(1.0, Color32::BLACK),
             StrokeKind::Inside,
         );
     }
+}
+
+fn paint_rotation_handle(painter: &egui::Painter, view: &Viewport, crops: &CropSet) {
+    let t = tokens();
+    let (knob, top) = rotation_handle(view, crops);
+    painter.line_segment([top, knob], Stroke::new(3.0, t.reticle_casing));
+    painter.line_segment([top, knob], Stroke::new(1.5, t.reticle_active));
+    painter.circle_filled(knob, 5.5, t.accent);
+    painter.circle_stroke(knob, 5.5, Stroke::new(1.5, t.reticle_active));
 }
 
 /// Darkens the frame outside the main crop at any angle: shades the whole
@@ -1177,21 +1281,23 @@ fn paint_crops(
 ) {
     let t = tokens();
     let painter = ui.painter_at(view.canvas);
-    let under = Stroke::new(3.0, Color32::from_black_alpha(160));
+    let under = Stroke::new(3.0, t.reticle_casing);
+    let chip_bg = Color32::from_rgba_unmultiplied(13, 14, 16, 224);
+    let chip_fg = Color32::from_rgb(0xF5, 0xF6, 0xF8);
     let main_points = polygon(view, crops.corners());
     let main_selected = crops.selected == Selected::Main;
 
     shade_outside(&painter, view, crops, bounds, texture, 120);
 
-    // Main crop: dashed and labelled when it holds sub-crops (film), solid
-    // otherwise. A dark under-stroke keeps it legible on light scans.
+    // Optical reticle: #FFFFFF active / #BCC5D4 secondary over a 3 px dark
+    // under-stroke so lines stay legible on both white paper and orange film.
     let fits = crops.fits(bounds);
     let main_colour = if !fits {
         t.error
     } else if main_selected {
-        t.accent
+        t.reticle_active
     } else {
-        Color32::from_rgb(0xE4, 0xE7, 0xE3)
+        t.reticle_secondary
     };
     let width = if main_selected && focused { 2.0 } else { 1.5 };
     outline(&painter, &main_points, under, false);
@@ -1221,7 +1327,7 @@ fn paint_crops(
     let (label_fill, label_text) = if main_selected {
         (t.accent, t.on_accent)
     } else {
-        (t.window, t.text)
+        (chip_bg, chip_fg)
     };
     let top_left = main_points
         .iter()
@@ -1249,9 +1355,9 @@ fn paint_crops(
         let colour = if !inside {
             t.error
         } else if selected {
-            t.accent
+            t.reticle_active
         } else {
-            t.text
+            t.reticle_secondary
         };
         outline(&painter, &points, under, false);
         outline(
@@ -1265,16 +1371,18 @@ fn paint_crops(
         } else {
             format!("{number} · Outside")
         };
-        let (fill, text) = if selected || !inside {
-            (colour, t.on_accent)
+        let (fill, text) = if !inside {
+            (t.error, t.on_accent)
+        } else if selected {
+            (t.accent, t.on_accent)
         } else {
-            (t.window.gamma_multiply(0.9), t.text)
+            (chip_bg, chip_fg)
         };
         let galley = painter.layout_no_wrap(tag, theme::small(), text);
         let at = points[0] + Vec2::new(4.0, 4.0);
         painter.rect_filled(
             Rect::from_min_size(at, galley.size() + Vec2::new(8.0, 2.0)),
-            2.0,
+            CornerRadius::same(RADIUS_SM),
             fill,
         );
         painter.galley(at + Vec2::new(4.0, 1.0), galley, text);
@@ -1283,10 +1391,7 @@ fn paint_crops(
     // Handles for the selection, plus the rotation handle on the main crop.
     paint_handles(&painter, view, crops, crops.selected_local());
     if sub_crops && main_selected {
-        let (knob, top) = rotation_handle(view, crops);
-        painter.line_segment([top, knob], Stroke::new(1.5, t.accent));
-        painter.circle_filled(knob, 5.5, t.accent);
-        painter.circle_stroke(knob, 5.5, Stroke::new(1.0, t.on_accent));
+        paint_rotation_handle(&painter, view, crops);
     }
 }
 
@@ -1296,8 +1401,9 @@ fn paint_draft(ui: &Ui, view: &Viewport, corners: [(f64, f64); 4]) {
     let points = polygon(view, corners);
     painter.add(Shape::convex_polygon(
         points.clone(),
-        t.accent.gamma_multiply(0.12),
+        t.reticle_active.gamma_multiply(0.08),
         Stroke::NONE,
     ));
-    outline(&painter, &points, Stroke::new(1.5, t.accent), true);
+    outline(&painter, &points, Stroke::new(3.0, t.reticle_casing), false);
+    outline(&painter, &points, Stroke::new(1.5, t.reticle_active), true);
 }
