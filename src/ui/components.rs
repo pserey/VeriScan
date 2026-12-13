@@ -302,6 +302,100 @@ mod tests {
         assert_eq!(format_bytes(999.0), "999 B");
         assert_eq!(format_bytes(49_800_000.0), "49.8 MB");
     }
+
+    #[test]
+    fn adjustment_slider_double_click_commits_neutral() {
+        let ctx = egui::Context::default();
+        let setting = crate::color::Setting::Gamma;
+        let (min, max) = setting.range();
+        let mut buffer = None;
+
+        let mut step = |time: f64,
+                        value: f64,
+                        events: Vec<egui::Event>|
+         -> (Option<AdjustEvent>, egui::Rect, egui::Rect) {
+            let mut got = None;
+            let mut slider_rect = egui::Rect::NOTHING;
+            let mut label_rect = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let inner = ui
+                        .scope(|ui| {
+                            ui.set_width(260.0);
+                            got = adjustment_slider(ui, setting, value, &mut buffer);
+                        })
+                        .response
+                        .rect;
+                    slider_rect = egui::Rect::from_min_max(
+                        egui::pos2(inner.left(), inner.bottom() - 18.0),
+                        inner.right_bottom(),
+                    );
+                    label_rect =
+                        egui::Rect::from_min_size(inner.left_top(), egui::vec2(50.0, 18.0));
+                });
+            });
+            out.textures_delta.clear();
+            (got, slider_rect, label_rect)
+        };
+
+        let (_, slider_rect, label_rect) = step(0.0, 1.8, vec![]);
+        let rail = slider_rect.shrink2(Vec2::new(slider_rect.height() / 2.0, 0.0));
+        let handle_x = rail.left() + ((1.8 - min) / (max - min)) as f32 * rail.width();
+        let handle = egui::pos2(handle_x, rail.center().y);
+
+        let press = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let release = |pos: egui::Pos2| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+
+        step(0.10, 1.8, vec![egui::Event::PointerMoved(handle)]);
+        let e1 = step(0.12, 1.8, press(handle)).0;
+        let e2 = step(0.14, 1.8, release(handle)).0;
+        let e3 = step(0.18, 1.8, press(handle)).0;
+        let e4 = step(0.20, 1.8, release(handle)).0;
+        assert!(
+            [e1, e2, e3, e4]
+                .iter()
+                .any(|e| *e == Some(AdjustEvent::Commit(setting.neutral()))),
+            "expected Commit(neutral) on handle double-click"
+        );
+
+        step(
+            1.00,
+            1.8,
+            vec![egui::Event::PointerMoved(label_rect.center())],
+        );
+        let l1 = step(1.02, 1.8, press(label_rect.center())).0;
+        let l2 = step(1.04, 1.8, release(label_rect.center())).0;
+        let l3 = step(1.08, 1.8, press(label_rect.center())).0;
+        let l4 = step(1.10, 1.8, release(label_rect.center())).0;
+        assert!(
+            [l1, l2, l3, l4]
+                .iter()
+                .any(|e| *e == Some(AdjustEvent::Commit(setting.neutral()))),
+            "expected Commit(neutral) on label double-click"
+        );
+    }
 }
 
 /// What happened to an adjustment control this frame.
@@ -331,7 +425,11 @@ pub fn adjustment_slider(
     let field_id = ui.make_persistent_id(("adjust-value", setting.label()));
     let label = ui
         .horizontal(|ui| {
-            let label = ui.label(RichText::new(setting.label()).color(t.text));
+            let label = ui.add(
+                egui::Label::new(RichText::new(setting.label()).color(t.text))
+                    .selectable(false)
+                    .sense(Sense::click()),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let focused = ui.memory(|m| m.has_focus(field_id));
                 let mut text = if focused {
@@ -392,7 +490,23 @@ pub fn adjustment_slider(
         ],
         Stroke::new(1.5, t.muted_text),
     );
-    if response.changed() && event.is_none() {
+    let handle_x = rail.left() + ((slider_value - min) / (max - min)) as f32 * rail.width();
+    let handle_radius = (response.rect.height() / 2.0).max(10.0);
+    let (double_clicked, pointer) = ui.input(|i| {
+        (
+            i.pointer
+                .button_double_clicked(egui::PointerButton::Primary),
+            i.pointer.interact_pos().or(i.pointer.latest_pos()),
+        )
+    });
+    let handle_double_clicked = (response.double_clicked()
+        || (response.contains_pointer() && double_clicked))
+        && pointer
+            .is_some_and(|p| p.distance(egui::pos2(handle_x, rail.center().y)) <= handle_radius);
+    if label.double_clicked() || handle_double_clicked {
+        *buffer = None;
+        event = Some(AdjustEvent::Commit(setting.neutral()));
+    } else if response.changed() && event.is_none() {
         event = Some(AdjustEvent::Drag(slider_value));
     }
     event

@@ -1115,3 +1115,83 @@ fn export_numbering_toggle_controls_custom_and_automatic_names() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn double_clicking_colour_slider_handle_or_label_resets_to_neutral() {
+    let double_click_at = |h: &mut Harness<'_, VeriScanApp>, pos: egui::Pos2| {
+        h.hover_at(pos);
+        h.step();
+        for _ in 0..2 {
+            h.input_mut().events.push(egui::Event::PointerMoved(pos));
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            });
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            });
+            h.step();
+        }
+    };
+
+    let (mut h, _control) = harness(Vec2::new(1280.0, 960.0), 1.0);
+    one_full_scan(&mut h);
+    h.get_by_label("Color").click();
+    h.step();
+    h.step();
+
+    // Move Gamma and Brightness away from their neutral values.
+    {
+        let ws = h.state_mut().workspace_mut();
+        ws.commit_adjust(veriscan::color::Setting::Gamma, 1.8)
+            .unwrap();
+        ws.commit_adjust(veriscan::color::Setting::Brightness, 40.0)
+            .unwrap();
+    }
+    h.step();
+    h.step();
+
+    // Double-click the Gamma slider's handle to reset it to 1.00.
+    let slider = h.get_by_role_and_label(Role::Slider, "Gamma").rect();
+    let rail = slider.shrink2(Vec2::new(slider.height() / 2.0, 0.0));
+    let (min, max) = veriscan::color::Setting::Gamma.range();
+    let handle_x = rail.left() + ((1.8 - min) / (max - min)) as f32 * rail.width();
+    let handle = egui::pos2(handle_x, rail.center().y);
+    double_click_at(&mut h, handle);
+    h.step();
+    assert!(
+        (h.state().workspace().active_adjust().gamma - 1.0).abs() < 1e-6,
+        "gamma reset to neutral: {}",
+        h.state().workspace().active_adjust().gamma
+    );
+    assert_eq!(
+        h.get_by_role_and_label(Role::TextInput, "Gamma")
+            .value()
+            .as_deref(),
+        Some("1.00")
+    );
+
+    // Double-click the Brightness label to reset it to 0.
+    let label = h
+        .get_by_role_and_label(Role::Label, "Brightness")
+        .rect()
+        .center();
+    double_click_at(&mut h, label);
+    h.step();
+    assert!(
+        h.state().workspace().active_adjust().brightness.abs() < 1e-6,
+        "brightness reset to neutral: {}",
+        h.state().workspace().active_adjust().brightness
+    );
+    assert_eq!(
+        h.get_by_role_and_label(Role::TextInput, "Brightness")
+            .value()
+            .as_deref(),
+        Some("0")
+    );
+}
