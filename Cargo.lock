@@ -4003,7 +4003,7 @@ dependencies = [
 
 [[package]]
 name = "veriscan"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "eframe",
