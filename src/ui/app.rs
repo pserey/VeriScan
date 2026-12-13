@@ -9,10 +9,13 @@ use eframe::egui::{
 };
 
 use super::canvas::{self, CanvasState, Textures};
-use super::components::{ButtonState, action_button, focus_ring, format_bytes, job_status};
-use super::icons;
+use super::components::{
+    ButtonState, action_button, focus_ring, format_bytes, hairline_divider, job_status,
+    theme_switcher,
+};
+use super::icons::{self, Icon, IconButton, IconTextButton};
 use super::inspector::{self, InspectorState, PaneId};
-use super::theme::{self, CANVAS_MIN, INSPECTOR_MIN, INSPECTOR_WIDTH, tokens};
+use super::theme::{self, CANVAS_MIN, INSPECTOR_MIN, INSPECTOR_WIDTH, RADIUS, RADIUS_SM, tokens};
 use crate::workspace::{Action, NoticeLevel, View, Workspace};
 
 /// How often to repaint while a job runs, so elapsed time keeps moving even
@@ -166,6 +169,9 @@ impl eframe::App for VeriScanApp {
         item_shortcuts(ui, &mut self.ws);
         let ids: Vec<u64> = self.ws.session.iter().map(|c| c.id).collect();
         self.textures.retain(&ids);
+        if theme::mode() != self.ws.theme() {
+            theme::apply(ui.ctx(), self.ws.theme());
+        }
         let t = tokens();
 
         egui::Panel::top("device-bar")
@@ -232,10 +238,10 @@ fn device_bar(ui: &mut Ui, ws: &mut Workspace) {
     let t = tokens();
     ui.horizontal(|ui| {
         ui.add(icons::logo_image(theme::mode(), 24.0));
-        ui.add_space(12.0);
+        hairline_divider(ui);
         let picker_label = ui.label(RichText::new("Scanner").color(t.muted_text));
-        // Leave room for Refresh and the connection status in narrow windows.
-        let picker_width = (ui.available_width() - 170.0).clamp(100.0, 260.0);
+        // Leave room for Refresh, connection status, and theme switcher in narrow windows.
+        let picker_width = (ui.available_width() - 250.0).clamp(72.0, 260.0);
         let current = match (&ws.device, &ws.opening) {
             (_, Some(name)) => format!("Opening {name}…"),
             (Some(device), None) => device.summary.label(),
@@ -243,43 +249,51 @@ fn device_bar(ui: &mut Ui, ws: &mut Workspace) {
             (None, None) => "Choose a scanner".into(),
         };
         ui.add_enabled_ui(!ws.is_busy(), |ui| {
-            ComboBox::from_id_salt("device.picker")
-                .width(picker_width)
-                .truncate()
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    let selected = ws.device.as_ref().map(|d| d.summary.name.clone());
-                    for device in ws.devices.clone() {
-                        let label = format!("{} ({})", device.label(), device.name);
-                        if ui
-                            .selectable_label(
-                                selected.as_deref() == Some(device.name.as_str()),
-                                label,
-                            )
-                            .clicked()
-                        {
-                            ws.select_device(&device.name);
+            ui.scope(|ui| {
+                ui.set_max_width(picker_width);
+                ComboBox::from_id_salt("device.picker")
+                    .width(picker_width)
+                    .truncate()
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        let selected = ws.device.as_ref().map(|d| d.summary.name.clone());
+                        for device in ws.devices.clone() {
+                            let label = format!("{} ({})", device.label(), device.name);
+                            if ui
+                                .selectable_label(
+                                    selected.as_deref() == Some(device.name.as_str()),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                ws.select_device(&device.name);
+                            }
                         }
-                    }
-                })
-                .response
-                .labelled_by(picker_label.id);
+                    })
+                    .response
+                    .labelled_by(picker_label.id);
+            });
         });
-        let refresh = if ws.discovering {
-            ButtonState::Busy
-        } else if ws.is_busy() {
-            ButtonState::Disabled
-        } else {
-            ButtonState::Ready
-        };
-        if action_button(ui, "Refresh", false, refresh).clicked() {
+        let refresh_enabled = ws.discovering || !ws.is_busy();
+        if ui
+            .add_enabled(
+                refresh_enabled,
+                IconButton::new(Icon::Refresh).busy(ws.discovering),
+            )
+            .clicked()
+        {
             ws.refresh();
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(next) = theme_switcher(ui, ws.theme()) {
+                ws.set_theme(next);
+                theme::apply(ui.ctx(), next);
+            }
+            hairline_divider(ui);
             let (text, colour) = match (&ws.device, &ws.opening) {
                 (_, Some(_)) => ("Connecting", t.warning),
-                (Some(_), None) => ("Connected", t.accent),
-                (None, None) => ("Not connected", t.muted_text),
+                (Some(_), None) => ("Connected", t.success),
+                (None, None) => ("Not connected", t.subtle_text),
             };
             ui.label(RichText::new(text).color(t.muted_text));
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
@@ -359,13 +373,16 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let idle = !ws.is_busy();
             if ui
-                .add_enabled(idle, egui::Button::new("New session"))
-                .on_hover_text("Clear the session")
+                .add_enabled(
+                    idle,
+                    IconTextButton::new(Icon::NewSession, "New session")
+                        .tooltip("Clear the session"),
+                )
                 .clicked()
             {
                 request = Some(SessionRequest::NewSession);
             }
-            ui.separator();
+            hairline_divider(ui);
             let selected = ws
                 .selected_capture()
                 .map(|c| c.id)
@@ -373,8 +390,7 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
             let position = selected.and_then(|id| ws.session.iter().position(|c| c.id == id));
             let last = ws.session.len().saturating_sub(1);
             if ui
-                .add_enabled(idle && selected.is_some(), egui::Button::new("Remove"))
-                .on_hover_text("Remove the selected item (Delete)")
+                .add_enabled(idle && selected.is_some(), IconButton::new(Icon::Remove))
                 .clicked()
                 && let Some(id) = selected
             {
@@ -383,9 +399,8 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
             if ui
                 .add_enabled(
                     idle && position.is_some_and(|p| p < last),
-                    egui::Button::new("Move right"),
+                    IconButton::new(Icon::MoveRight),
                 )
-                .on_hover_text("Alt+Right")
                 .clicked()
                 && let Some(id) = selected
             {
@@ -394,15 +409,14 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
             if ui
                 .add_enabled(
                     idle && position.is_some_and(|p| p > 0),
-                    egui::Button::new("Move left"),
+                    IconButton::new(Icon::MoveLeft),
                 )
-                .on_hover_text("Alt+Left")
                 .clicked()
                 && let Some(id) = selected
             {
                 ws.move_capture(id, -1);
             }
-            ui.separator();
+            hairline_divider(ui);
             canvas::edit_tools(ui, ws);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 egui::ScrollArea::horizontal()
@@ -432,7 +446,7 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
                                     )
                                 });
                                 let painter = ui.painter();
-                                painter.rect_filled(rect, CornerRadius::same(3), t.panel);
+                                painter.rect_filled(rect, CornerRadius::same(RADIUS), t.panel);
                                 let [w, h] = texture.size();
                                 let scale = ((rect.width() - 8.0) / w as f32)
                                     .min((rect.height() - 8.0) / h as f32);
@@ -456,30 +470,32 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
                                 };
                                 painter.rect_stroke(
                                     rect,
-                                    CornerRadius::same(3),
+                                    CornerRadius::same(RADIUS),
                                     outline,
                                     StrokeKind::Inside,
                                 );
                                 let label = (index + 1).to_string();
-                                let galley = painter.layout_no_wrap(
-                                    label,
-                                    theme::small(),
-                                    if shown { t.on_accent } else { t.text },
-                                );
+                                let tag_text = if shown {
+                                    t.on_accent
+                                } else {
+                                    egui::Color32::from_rgb(0xF5, 0xF6, 0xF8)
+                                };
+                                let galley =
+                                    painter.layout_no_wrap(label, theme::small(), tag_text);
                                 let tag = egui::Rect::from_min_size(
                                     rect.left_top() + Vec2::new(3.0, 3.0),
                                     galley.size() + Vec2::new(6.0, 2.0),
                                 );
                                 painter.rect_filled(
                                     tag,
-                                    2.0,
+                                    CornerRadius::same(RADIUS_SM),
                                     if shown {
                                         t.accent
                                     } else {
-                                        t.window.gamma_multiply(0.9)
+                                        egui::Color32::from_rgba_unmultiplied(13, 14, 16, 224)
                                     },
                                 );
-                                painter.galley(tag.min + Vec2::new(3.0, 1.0), galley, t.text);
+                                painter.galley(tag.min + Vec2::new(3.0, 1.0), galley, tag_text);
                                 if !capture.exported {
                                     // A small dot marks items with changes to export.
                                     painter.circle_filled(

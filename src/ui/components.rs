@@ -8,15 +8,21 @@ use eframe::egui::{
     Ui, Vec2, WidgetInfo,
 };
 
+use super::icons::Icon;
 use super::theme::{
-    self, CONTROL_HEIGHT, FOCUS_WIDTH, GAP, GROUP_GAP, RADIUS, RADIUS_SM, tokens,
+    self, CONTROL_HEIGHT, FOCUS_WIDTH, GAP, GROUP_GAP, RADIUS, RADIUS_LG, RADIUS_SM, ThemeMode,
+    tokens,
 };
 use crate::scanner::Progress;
 
 /// A short heading followed by aligned option rows.
 pub fn section<R>(ui: &mut Ui, heading: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(GROUP_GAP / 2.0);
-    ui.label(RichText::new(heading).font(theme::section()).color(tokens().text));
+    ui.label(
+        RichText::new(heading)
+            .font(theme::section())
+            .color(tokens().text),
+    );
     ui.add_space(2.0);
     let result = contents(ui);
     ui.add_space(GROUP_GAP / 2.0);
@@ -134,6 +140,82 @@ pub fn action_button(ui: &mut Ui, label: &str, primary: bool, state: ButtonState
         }
     }
     response
+}
+
+/// A subtle 1 px vertical hairline separator for bars and toolbars.
+pub fn hairline_divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x;
+        ui.painter().line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            Stroke::new(1.0, tokens().divider),
+        );
+    }
+}
+
+/// A compact 2-icon `[ Darkroom | Flatbed ]` segmented pill. Returns the newly
+/// chosen mode if the user clicked a different segment.
+pub fn theme_switcher(ui: &mut Ui, current: ThemeMode) -> Option<ThemeMode> {
+    let t = tokens();
+    let mut chosen = None;
+    egui::Frame::NONE
+        .fill(t.matte)
+        .stroke(Stroke::new(1.0, t.divider))
+        .corner_radius(CornerRadius::same(RADIUS_LG))
+        .inner_margin(egui::Margin::same(2))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(28.0 * 2.0 + 2.0, 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (mode, icon) in [
+                        (ThemeMode::Dark, Icon::ThemeDark),
+                        (ThemeMode::Light, Icon::ThemeLight),
+                    ] {
+                        let active = current == mode;
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                        response.widget_info(|| {
+                            WidgetInfo::selected(Role::Button, true, active, icon.label())
+                        });
+                        if ui.is_rect_visible(rect) {
+                            let hovered = response.hovered();
+                            let (fill, outline, fg) = if active {
+                                (t.field_hover, Some(t.control_outline), t.text)
+                            } else if hovered {
+                                (t.field, None, t.text)
+                            } else {
+                                (egui::Color32::TRANSPARENT, None, t.muted_text)
+                            };
+                            let painter = ui.painter();
+                            if fill != egui::Color32::TRANSPARENT {
+                                painter.rect_filled(rect, CornerRadius::same(RADIUS), fill);
+                            }
+                            if let Some(outline) = outline {
+                                painter.rect_stroke(
+                                    rect,
+                                    CornerRadius::same(RADIUS),
+                                    Stroke::new(1.0, outline),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let icon_rect =
+                                egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+                            icon.paint(ui, icon_rect, fg);
+                            if response.has_focus() {
+                                focus_ring(ui, rect);
+                            }
+                        }
+                        if response.on_hover_text(icon.tooltip()).clicked() && !active {
+                            chosen = Some(mode);
+                        }
+                    }
+                },
+            );
+        });
+    chosen
 }
 
 /// The 2 pt accent focus outline.

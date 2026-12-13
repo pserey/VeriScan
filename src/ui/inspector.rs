@@ -4,12 +4,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use eframe::egui::{self, Align, ComboBox, DragValue, Layout, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{
+    self, Align, Align2, ComboBox, DragValue, FontId, Layout, RichText, Role, ScrollArea, Sense,
+    Stroke, TextEdit, Ui, Vec2, WidgetInfo,
+};
 
 use super::components::{
-    AdjustEvent, ButtonState, action_button, adjustment_slider, hint, invalid, option_row, section,
+    AdjustEvent, ButtonState, action_button, adjustment_slider, focus_ring, hint, invalid,
+    option_row, section,
 };
-use super::theme::{GAP, tokens};
+use super::icons::{Icon, IconButton, IconTextButton};
+use super::theme::{self, GAP, tokens};
 use crate::color::Setting;
 use crate::crop::{Field, Preset};
 use crate::crop_set::Selected;
@@ -101,16 +106,7 @@ impl InspectorState {
 
 pub fn show(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
     state.poll_folder(ws);
-    ui.horizontal(|ui| {
-        for pane in PaneId::ALL {
-            let selected = state.active == pane;
-            let button = egui::Button::selectable(selected, pane.label());
-            if ui.add(button).clicked() {
-                state.active = pane;
-            }
-        }
-    });
-    ui.separator();
+    inspector_tabs(ui, &mut state.active);
     ScrollArea::vertical()
         .id_salt("inspector-scroll")
         .auto_shrink([false, false])
@@ -123,6 +119,74 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
                 PaneId::Output => output_pane(ui, ws, state),
             }
         });
+}
+
+fn inspector_tabs(ui: &mut Ui, active: &mut PaneId) {
+    let t = tokens();
+    let row_response = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let mut active_rect = None;
+        for pane in PaneId::ALL {
+            let selected = *active == pane;
+            let font = if selected {
+                theme::section()
+            } else {
+                FontId::new(13.0, theme::font_medium())
+            };
+            let label = pane.label();
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), font.clone(), t.text);
+            let size = Vec2::new(galley.size().x + 20.0, 32.0);
+            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+            response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, label));
+            if ui.is_rect_visible(rect) {
+                let colour = if selected || response.hovered() {
+                    t.text
+                } else {
+                    t.muted_text
+                };
+                ui.painter()
+                    .text(rect.center(), Align2::CENTER_CENTER, label, font, colour);
+                if response.has_focus() {
+                    focus_ring(ui, rect.shrink(2.0));
+                }
+            }
+            if selected {
+                active_rect = Some(rect);
+            }
+            if response.clicked() {
+                *active = pane;
+            }
+        }
+        active_rect
+    });
+    let y = row_response.response.rect.bottom();
+    let left = ui.min_rect().left().min(row_response.response.rect.left());
+    let right = left + ui.available_width();
+    let painter = ui.painter();
+    painter.line_segment(
+        [egui::pos2(left, y), egui::pos2(right, y)],
+        Stroke::new(1.0, t.divider),
+    );
+    if let Some(rect) = row_response.inner {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), y - 1.0),
+                egui::pos2(rect.right(), y - 1.0),
+            ],
+            Stroke::new(2.0, t.accent),
+        );
+    }
+    ui.add_space(4.0);
+}
+
+fn mono_drag_value(ui: &mut Ui, drag: DragValue<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        ui.style_mut().override_font_id = Some(theme::mono());
+        ui.add(drag)
+    })
+    .inner
 }
 
 fn dpi_label(dpi: f64) -> String {
@@ -271,7 +335,8 @@ fn input_pane(ui: &mut Ui, ws: &mut Workspace) {
                 }
                 Resolutions::Range { min, max, step } => {
                     let mut value = settings.resolution.unwrap_or(*min);
-                    let response = ui.add(
+                    let response = mono_drag_value(
+                        ui,
                         DragValue::new(&mut value)
                             .range(*min..=*max)
                             .speed(step.max(1.0))
@@ -392,7 +457,8 @@ fn crop_pane(ui: &mut Ui, ws: &mut Workspace) {
         ] {
             option_row(ui, label, |ui| {
                 let mut edited = value;
-                let response = ui.add(
+                let response = mono_drag_value(
+                    ui,
                     DragValue::new(&mut edited)
                         .range(0.0..=bounds.width.max(bounds.height) * 2.0)
                         .speed(0.1)
@@ -408,7 +474,8 @@ fn crop_pane(ui: &mut Ui, ws: &mut Workspace) {
         if ws.sub_crops_enabled() && selected == Selected::Main {
             option_row(ui, "Angle", |ui| {
                 let mut angle = ws.crop.as_ref().map_or(0.0, |c| c.angle);
-                let response = ui.add(
+                let response = mono_drag_value(
+                    ui,
                     DragValue::new(&mut angle)
                         .range(-45.0..=45.0)
                         .speed(0.1)
@@ -512,7 +579,10 @@ fn color_pane(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
             ws.auto_levels();
             state.adjust_error = None;
         }
-        if ui.button("Reset").clicked() {
+        if ui
+            .add(IconTextButton::new(Icon::Reset, "Reset").tooltip("Reset adjustments"))
+            .clicked()
+        {
             ws.reset_adjust();
             state.adjust_error = None;
         }
@@ -727,8 +797,7 @@ fn output_pane(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
             .horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     browse = ui
-                        .add_enabled(!picking, egui::Button::new("Browse…"))
-                        .on_hover_text("Choose the folder in your file manager")
+                        .add_enabled(!picking, IconButton::new(Icon::BrowseFolder))
                         .clicked();
                     ui.add(
                         TextEdit::singleline(text)
@@ -797,7 +866,7 @@ fn output_pane(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
                     ui.label(
                         RichText::new(format!("Next: {shown}"))
                             .small()
-                            .color(t.muted_text),
+                            .color(t.subtle_text),
                     );
                 }
             }

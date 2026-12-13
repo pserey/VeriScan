@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, ComboBox, DragValue, Frame, Margin, RichText, ScrollArea, Ui};
 
 use super::components::{
-    ButtonState, action_button, hint, invalid, job_status, option_row, section,
+    ButtonState, action_button, hint, invalid, job_status, option_row, section, theme_switcher,
 };
-use super::theme::{self, ThemeMode, tokens};
+use super::icons::{Icon, IconButton, IconTextButton};
+use super::theme::{self, tokens};
 use crate::scanner::Progress;
 
 pub struct DevScene {
@@ -48,24 +49,11 @@ impl DevScene {
     fn contents(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("VeriScan shared controls").font(theme::heading()));
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    let current = theme::mode();
-                    if ui
-                        .selectable_label(current == ThemeMode::Light, "Flatbed")
-                        .clicked()
-                    {
-                        theme::apply(ui.ctx(), ThemeMode::Light);
-                    }
-                    if ui
-                        .selectable_label(current == ThemeMode::Dark, "Darkroom")
-                        .clicked()
-                    {
-                        theme::apply(ui.ctx(), ThemeMode::Dark);
-                    }
-                },
-            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(next) = theme_switcher(ui, theme::mode()) {
+                    theme::apply(ui.ctx(), next);
+                }
+            });
         });
         hint(
             ui,
@@ -87,6 +75,30 @@ impl DevScene {
             });
         });
 
+        section(ui, "Icon controls", |ui| {
+            ui.horizontal(|ui| {
+                for icon in [
+                    Icon::Crop,
+                    Icon::RotateLeft,
+                    Icon::RotateRight,
+                    Icon::FlipHorizontal,
+                    Icon::Refresh,
+                    Icon::MoveLeft,
+                    Icon::MoveRight,
+                    Icon::Remove,
+                    Icon::BrowseFolder,
+                ] {
+                    let _ = ui.add(IconButton::new(icon));
+                }
+                let _ = ui.add(IconButton::new(Icon::Refresh).busy(true));
+                let _ = ui.add_enabled(false, IconButton::new(Icon::Remove));
+            });
+            ui.horizontal(|ui| {
+                let _ = ui.add(IconTextButton::new(Icon::Reset, "Reset"));
+                let _ = ui.add(IconTextButton::new(Icon::NewSession, "New session"));
+            });
+        });
+
         section(ui, "Option rows", |ui| {
             ui.set_max_width(320.0);
             option_row(ui, "Mode", |ui| {
@@ -100,11 +112,15 @@ impl DevScene {
                     .response
             });
             option_row(ui, "Capture", |ui| {
-                ui.add(
-                    DragValue::new(&mut self.dpi)
-                        .range(50.0..=4800.0)
-                        .suffix(" dpi"),
-                )
+                ui.scope(|ui| {
+                    ui.style_mut().override_font_id = Some(theme::mono());
+                    ui.add(
+                        DragValue::new(&mut self.dpi)
+                            .range(50.0..=4800.0)
+                            .suffix(" dpi"),
+                    )
+                })
+                .inner
             });
             ui.add_enabled_ui(false, |ui| {
                 option_row(ui, "Source", |ui| {
@@ -117,7 +133,11 @@ impl DevScene {
             hint(ui, "Source is disabled while the scanner is working.");
             option_row(ui, "Width", |ui| {
                 let mut width = 260.0;
-                ui.add(DragValue::new(&mut width).suffix(" mm"))
+                ui.scope(|ui| {
+                    ui.style_mut().override_font_id = Some(theme::mono());
+                    ui.add(DragValue::new(&mut width).suffix(" mm"))
+                })
+                .inner
             });
             invalid(ui, "Width exceeds the 216.0 mm bed.");
         });
