@@ -1195,3 +1195,110 @@ fn double_clicking_colour_slider_handle_or_label_resets_to_neutral() {
         Some("0")
     );
 }
+
+#[test]
+fn post_crop_matches_preview_draw_cursor_nudge_and_zoom() {
+    let (mut h, _control) = harness(REFERENCE, 1.0);
+    one_full_scan(&mut h);
+    let (w, hgt, dpi) = {
+        let c = &h.state().workspace().session[0];
+        (c.image.width, c.image.height, c.image.dpi)
+    };
+    let mm = |px: f64| px * 25.4 / dpi;
+
+    crop_tool_click(&mut h);
+    let view = h.state().canvas_viewport().expect("canvas");
+
+    // 1. On a full-frame re-crop, hovering inside does NOT show a hand cursor.
+    let mid = view.to_screen(mm(f64::from(w) / 2.0), mm(f64::from(hgt) / 2.0));
+    h.hover_at(mid);
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, CursorIcon::Grab);
+
+    // 2. Ctrl+scroll zooms in during re-crop, and plain scroll pans once zoomed.
+    let zoom_before = h.state().canvas_viewport().unwrap().zoom;
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, 2.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::CTRL,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.step();
+    h.step();
+    let after_zoom = h.state().canvas_viewport().unwrap();
+    assert!(
+        after_zoom.zoom > zoom_before,
+        "Ctrl+scroll should zoom in during re-crop ({} -> {})",
+        zoom_before,
+        after_zoom.zoom
+    );
+
+    let pan_before = after_zoom.pan;
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(30.0, -20.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.step();
+    h.step();
+    let after_pan = h.state().canvas_viewport().unwrap();
+    assert_ne!(after_pan.pan, pan_before, "scroll should pan while zoomed");
+
+    // Reset zoom to Fit before dragging.
+    h.get_by_label("Fit").click();
+    h.step();
+    h.step();
+    let view = h.state().canvas_viewport().expect("canvas");
+
+    // 3. First drag inside a full-frame re-crop draws a new crop.
+    let from = view.to_screen(mm(f64::from(w) * 0.2), mm(f64::from(hgt) * 0.2));
+    let to = view.to_screen(mm(f64::from(w) * 0.6), mm(f64::from(hgt) * 0.6));
+    h.drag_at(from);
+    h.step();
+    for i in 1..=5 {
+        h.hover_at(from + (to - from) * (i as f32 / 5.0));
+        h.step();
+    }
+    h.drop_at(to);
+    h.step();
+    let drawn = h.state().workspace().post_crop.as_ref().unwrap().draft;
+    assert!(
+        drawn.width < w * 3 / 4 && drawn.height < hgt * 3 / 4,
+        "dragging inside full frame should draw a new crop: {drawn:?}"
+    );
+
+    // 4. Hand cursor appears inside the smaller crop, and not outside it.
+    let inside = view.to_screen(
+        mm(f64::from(drawn.x) + f64::from(drawn.width) / 2.0),
+        mm(f64::from(drawn.y) + f64::from(drawn.height) / 2.0),
+    );
+    let outside = view.to_screen(mm(f64::from(w) * 0.85), mm(f64::from(hgt) * 0.85));
+    h.hover_at(inside);
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::Grab);
+    h.hover_at(outside);
+    h.step();
+    assert_ne!(h.output().platform_output.cursor_icon, CursorIcon::Grab);
+
+    // 5. Arrow keys nudge the re-crop; Shift moves by a larger step.
+    let before_nudge = h.state().workspace().post_crop.as_ref().unwrap().draft;
+    h.key_press(Key::ArrowRight);
+    h.step();
+    let after_right = h.state().workspace().post_crop.as_ref().unwrap().draft;
+    assert!(
+        after_right.x > before_nudge.x,
+        "ArrowRight should nudge right: {before_nudge:?} -> {after_right:?}"
+    );
+    let small_step = after_right.x - before_nudge.x;
+
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+    h.step();
+    let after_shift_down = h.state().workspace().post_crop.as_ref().unwrap().draft;
+    assert!(
+        after_shift_down.y - after_right.y > small_step,
+        "Shift+ArrowDown should nudge by a larger step: {after_right:?} -> {after_shift_down:?}"
+    );
+}

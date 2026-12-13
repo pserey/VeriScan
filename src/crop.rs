@@ -334,7 +334,10 @@ impl Viewport {
     /// Zooms by `factor`, keeping the source point under `anchor` fixed.
     pub fn zoom_about(&mut self, anchor: Pos2, factor: f32) {
         let fixed = self.to_mm(anchor);
-        self.zoom = (self.zoom * factor).clamp(0.05, 400.0);
+        let fit = Self::fit_zoom(self.canvas, self.bounds);
+        let min = (fit * 0.25).min(0.05);
+        let max = (fit * 64.0).max(400.0);
+        self.zoom = (self.zoom * factor).clamp(min, max);
         let moved = self.to_screen(fixed.0, fixed.1);
         self.pan += anchor - moved;
     }

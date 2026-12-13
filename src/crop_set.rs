@@ -318,7 +318,11 @@ impl CropSet {
         } else {
             crop::NUDGE_MM
         };
-        let (dx, dy) = (f64::from(dx) * step, f64::from(dy) * step);
+        self.nudge_by(f64::from(dx) * step, f64::from(dy) * step, source);
+    }
+
+    /// Moves the selected crop by `(dx, dy)` in source mm.
+    pub fn nudge_by(&mut self, dx: f64, dy: f64, source: Area) {
         match self.selected {
             Selected::Main => self.move_main(dx, dy, source),
             Selected::Sub(id) => self.move_sub(id, dx, dy),

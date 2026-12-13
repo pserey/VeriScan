@@ -140,12 +140,6 @@ enum DragKind {
     MoveSub(u64),
     ResizeSub(u64, Handle),
     Rotate,
-    /// Crop edits on a captured item; `Drag::start` holds the draft as
-    /// shown, in mm.
-    ItemMove,
-    ItemResize(Handle),
-    ItemRotate,
-    ItemDraw,
 }
 
 #[derive(Debug, Clone)]
@@ -216,9 +210,11 @@ fn pixel_area(image: &ScanImage) -> Area {
 
 pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mut CanvasState) {
     let post_crop = ws.post_crop.as_ref().map(|p| p.id);
+    let opened_post_crop = state.post_crop != post_crop && post_crop.is_some();
     if state.view != Some(ws.view) || state.post_crop != post_crop {
         state.fit();
         state.drag = None;
+        state.draft = None;
         state.view = Some(ws.view);
         state.post_crop = post_crop;
     }
@@ -243,6 +239,9 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
     };
     let id = ui.scope_id().with("canvas");
     let response = ui.interact(rect, id, Sense::click_and_drag());
+    if opened_post_crop {
+        response.request_focus();
+    }
     let label = match ws.view {
         View::Preview => "Preview canvas",
         View::Captured => "Captured image canvas",
@@ -261,9 +260,15 @@ pub fn show(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures, state: &mu
     };
 
     // Zoom with Ctrl+scroll or pinch about the pointer; scroll pans.
-    if response.hovered() {
-        let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
-        if let Some(pointer) = response.hover_pos() {
+    if response.contains_pointer() {
+        let (zoom, scroll, pointer) = ui.input(|i| {
+            (
+                i.zoom_delta(),
+                i.smooth_scroll_delta,
+                i.pointer.hover_pos().or(i.pointer.latest_pos()),
+            )
+        });
+        if let Some(pointer) = response.hover_pos().or(pointer) {
             if (zoom - 1.0).abs() > f32::EPSILON {
                 view.zoom_about(pointer, zoom);
                 state.zoom = Some(view.zoom);
@@ -635,8 +640,8 @@ fn shown_crop(post: &PostCrop) -> CropSet {
     crops
 }
 
-/// Moving, resizing, turning, or redrawing the crop of a captured item
-/// inside its frame. Enter applies; Escape cancels.
+/// Moving, resizing, turning, nudging, or redrawing the crop of a captured
+/// item inside its frame. Enter applies; Escape cancels.
 fn post_crop_interaction(
     ui: &mut Ui,
     ws: &mut Workspace,
@@ -651,11 +656,8 @@ fn post_crop_interaction(
     let dpi = post.frame.dpi;
     let bounds = pixel_area(&post.frame);
     let crops = shown_crop(&post);
-    let local = crops.local_bounds();
+    let px_mm = 25.4 / if dpi > 0.0 { dpi } else { 25.4 };
 
-    if response.clicked() || response.drag_started() {
-        response.request_focus();
-    }
     if !ui.ctx().text_edit_focused() {
         let (apply, cancel) = ui.input_mut(|i| {
             (
@@ -672,105 +674,45 @@ fn post_crop_interaction(
         }
     }
 
-    if state.drag.is_none()
-        && let Some(pointer) = response.hover_pos()
-    {
-        let (x, y) = view.to_mm(pointer);
-        let icon = if rotation_handle(view, &crops).0.distance(pointer) <= HANDLE_HIT {
-            CursorIcon::Alias
-        } else if let Some(handle) = handle_at(view, &crops, local, pointer) {
-            cursor_for(handle)
-        } else if crops.pick(x, y).is_some() {
-            CursorIcon::Grab
-        } else {
-            CursorIcon::Crosshair
-        };
-        ui.ctx().set_cursor_icon(icon);
-    }
-    if state
-        .drag
-        .as_ref()
-        .is_some_and(|d| matches!(d.kind, DragKind::ItemMove))
-    {
-        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-    }
-
-    let pointer = response.interact_pointer_pos().or(response.hover_pos());
-    let press_origin = ui.input(|i| i.pointer.press_origin());
-    if response.drag_started()
-        && let Some(press) = press_origin.or(pointer)
-    {
-        let start_mm = view.to_mm(press);
-        let secondary = ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
-        let on_frame = start_mm.0 >= bounds.x
-            && start_mm.0 <= bounds.x + bounds.width
-            && start_mm.1 >= bounds.y
-            && start_mm.1 <= bounds.y + bounds.height;
-        let kind = if secondary {
-            Some(DragKind::Pan)
-        } else if rotation_handle(view, &crops).0.distance(press) <= HANDLE_HIT {
-            Some(DragKind::ItemRotate)
-        } else if let Some(handle) = handle_at(view, &crops, local, press) {
-            Some(DragKind::ItemResize(handle))
-        } else if crops.pick(start_mm.0, start_mm.1).is_some() {
-            Some(DragKind::ItemMove)
-        } else {
-            on_frame.then_some(DragKind::ItemDraw)
-        };
-        state.drag = kind.map(|kind| Drag {
-            kind,
-            start: Some(crops.clone()),
-            start_mm,
-        });
-    }
-
-    if response.dragged()
-        && let (Some(drag), Some(pointer)) = (state.drag.clone(), pointer)
-        && let Some(start) = drag.start.clone()
-    {
-        let now = view.to_mm(pointer);
-        let (dx, dy) = (now.0 - drag.start_mm.0, now.1 - drag.start_mm.1);
-        let mut next = start.clone();
-        let changed = match drag.kind {
-            DragKind::Pan => {
-                state.zoom = Some(view.zoom);
-                state.pan = view.pan + response.drag_delta();
-                false
+    let config = CropEditorConfig {
+        editable: true,
+        allow_rotation: true,
+        allow_sub_crops: false,
+        tool: CropTool::Select,
+        min_draw_mm: px_mm,
+        nudge_mm: (
+            crop::NUDGE_MM.max(px_mm),
+            crop::NUDGE_LARGE_MM.max(10.0 * px_mm),
+        ),
+    };
+    run_crop_interaction(
+        ui,
+        state,
+        view,
+        response,
+        bounds,
+        Some(&crops),
+        config,
+        |action| match action {
+            CropAction::Update(next) => {
+                ws.set_post_crop_draft(mm_to_px(next.main, dpi), next.angle);
             }
-            DragKind::ItemMove => {
-                next.move_main(dx, dy, bounds);
-                true
+            CropAction::Draw(rect) => {
+                let next = crop::clamp(rect, bounds);
+                ws.set_post_crop_draft(mm_to_px(next, dpi), 0.0);
             }
-            DragKind::ItemResize(handle) => {
-                next.resize_main(handle, dx, dy, bounds);
-                true
+            CropAction::Nudge(dx, dy) => {
+                let mut next = crops.clone();
+                next.nudge_by(dx, dy, bounds);
+                ws.set_post_crop_draft(mm_to_px(next.main, dpi), next.angle);
             }
-            DragKind::ItemRotate => {
-                let (cx, cy) = start.centre();
-                let centre = view.to_screen(cx, cy);
-                let press = view.to_screen(drag.start_mm.0, drag.start_mm.1);
-                let turn = angle_about(centre, pointer) - angle_about(centre, press);
-                next.rotate_to(start.angle + turn, bounds);
-                true
-            }
-            DragKind::ItemDraw => {
-                // A new crop starts straight.
-                let rect = local_rect(drag.start_mm, now);
-                let drawn = rect.width > 0.0 && rect.height > 0.0;
-                if drawn {
-                    next = CropSet::new(crop::clamp(rect, bounds));
-                }
-                drawn
-            }
-            _ => false,
-        };
-        if changed {
-            ws.set_post_crop_draft(mm_to_px(next.main, dpi), next.angle);
-        }
-    }
-    if response.drag_stopped() {
-        state.drag = None;
-    }
+            CropAction::Select(_)
+            | CropAction::AddSub(_)
+            | CropAction::FinishSubTool
+            | CropAction::SelectNeighbour(_)
+            | CropAction::RemoveSelectedSub => {}
+        },
+    );
 
     // Shade the frame around the turned crop.
     let Some(post) = &ws.post_crop else { return };
@@ -786,6 +728,9 @@ fn post_crop_interaction(
     outline(&painter, &corners, Stroke::new(1.5, colour), false);
     paint_handles(&painter, view, &crops, crops.local_bounds());
     paint_rotation_handle(&painter, view, &crops);
+    if let Some(draft) = state.draft {
+        paint_draft(ui, view, draft);
+    }
 
     let shown = post.shown_draft();
     let angle = if crops.is_rotated() {
@@ -913,18 +858,39 @@ fn local_rect(a: (f64, f64), b: (f64, f64)) -> Area {
     }
 }
 
-fn crop_interaction(
+struct CropEditorConfig {
+    editable: bool,
+    allow_rotation: bool,
+    allow_sub_crops: bool,
+    tool: CropTool,
+    min_draw_mm: f64,
+    nudge_mm: (f64, f64),
+}
+
+enum CropAction {
+    Update(CropSet),
+    Draw(Area),
+    Select(Selected),
+    AddSub(Area),
+    FinishSubTool,
+    Nudge(f64, f64),
+    SelectNeighbour(isize),
+    RemoveSelectedSub,
+}
+
+/// Shared pointer and keyboard interaction core for both Preview cropping and
+/// Captured item re-cropping.
+#[allow(clippy::too_many_arguments)]
+fn run_crop_interaction(
     ui: &mut Ui,
-    ws: &mut Workspace,
     state: &mut CanvasState,
     view: &Viewport,
     response: &egui::Response,
-    texture: Option<egui::TextureId>,
+    bounds: Area,
+    crops: Option<&CropSet>,
+    config: CropEditorConfig,
+    mut on_action: impl FnMut(CropAction),
 ) {
-    let Some(bounds) = ws.bounds() else { return };
-    let editable = ws.preview.is_some();
-    let sub_crops = ws.sub_crops_enabled();
-
     if response.clicked() || response.drag_started() {
         response.request_focus();
     }
@@ -939,8 +905,8 @@ fn crop_interaction(
                 },
             )
         });
-        if editable {
-            if sub_crops && let Some(crops) = &mut ws.crop {
+        if config.editable && !ui.ctx().text_edit_focused() {
+            if config.allow_sub_crops && crops.is_some() {
                 let (previous, next) = ui.input_mut(|i| {
                     (
                         i.consume_key(Modifiers::ALT, Key::ArrowLeft),
@@ -948,7 +914,7 @@ fn crop_interaction(
                     )
                 });
                 if previous || next {
-                    crops.select_neighbour(if previous { -1 } else { 1 });
+                    on_action(CropAction::SelectNeighbour(if previous { -1 } else { 1 }));
                 }
             }
             for (key, dx, dy) in [
@@ -964,27 +930,37 @@ fn crop_interaction(
                     (shifted, !shifted && i.consume_key(Modifiers::NONE, key))
                 });
                 if plain || shifted {
-                    ws.nudge_crop(dx, dy, shifted);
+                    let step = if shifted {
+                        config.nudge_mm.1
+                    } else {
+                        config.nudge_mm.0
+                    };
+                    on_action(CropAction::Nudge(
+                        f64::from(dx) * step,
+                        f64::from(dy) * step,
+                    ));
                 }
             }
-            if ui.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::Delete)
-                    || i.consume_key(Modifiers::NONE, Key::Backspace)
-            }) {
-                ws.remove_selected_sub_crop();
+            if config.allow_sub_crops
+                && ui.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Delete)
+                        || i.consume_key(Modifiers::NONE, Key::Backspace)
+                })
+            {
+                on_action(CropAction::RemoveSelectedSub);
             }
         }
     }
 
     let pointer = response.interact_pointer_pos().or(response.hover_pos());
     // Hover cursor.
-    if editable
+    if config.editable
         && state.drag.is_none()
-        && ws.crop_tool == CropTool::Select
-        && let (Some(pointer), Some(crops)) = (response.hover_pos(), &ws.crop)
+        && config.tool == CropTool::Select
+        && let (Some(pointer), Some(crops)) = (response.hover_pos(), crops)
     {
         let (x, y) = view.to_mm(pointer);
-        let icon = if sub_crops
+        let icon = if config.allow_rotation
             && crops.selected == Selected::Main
             && rotation_handle(view, crops).0.distance(pointer) <= HANDLE_HIT
         {
@@ -997,7 +973,7 @@ fn crop_interaction(
         if let Some(icon) = icon {
             ui.ctx().set_cursor_icon(icon);
         }
-    } else if editable && ws.crop_tool != CropTool::Select && response.hovered() {
+    } else if config.editable && config.tool != CropTool::Select && response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
     }
     // A move keeps the closed hand even when the pointer leaves the crop.
@@ -1011,14 +987,13 @@ fn crop_interaction(
 
     // A plain click selects the crop under the pointer.
     if response.clicked()
-        && editable
-        && ws.crop_tool == CropTool::Select
-        && let Some(pointer) = pointer
-        && let Some(crops) = &ws.crop
+        && config.editable
+        && config.tool == CropTool::Select
+        && let (Some(pointer), Some(crops)) = (pointer, crops)
     {
         let (x, y) = view.to_mm(pointer);
         if let Some(selected) = crops.pick(x, y) {
-            ws.select_crop(selected);
+            on_action(CropAction::Select(selected));
         }
     }
 
@@ -1034,18 +1009,19 @@ fn crop_interaction(
             && start_mm.0 <= bounds.x + bounds.width
             && start_mm.1 >= bounds.y
             && start_mm.1 <= bounds.y + bounds.height;
-        let crops = ws.crop.clone();
-        let kind = if secondary || !editable {
+        let kind = if secondary || !config.editable {
             Some(DragKind::Pan)
         } else {
-            match (ws.crop_tool, &crops) {
-                (CropTool::AddSubCrop, Some(crops)) => Some(DragKind::AddSub {
-                    anchor: crops.to_local(start_mm.0, start_mm.1),
-                }),
-                (CropTool::AddSubCrop, None) => None,
+            match (config.tool, crops) {
+                (CropTool::AddSubCrop, Some(crops)) if config.allow_sub_crops => {
+                    Some(DragKind::AddSub {
+                        anchor: crops.to_local(start_mm.0, start_mm.1),
+                    })
+                }
+                (CropTool::AddSubCrop, _) => None,
                 (CropTool::Select, None) => inside_bounds.then_some(DragKind::Draw),
                 (CropTool::Select, Some(crops)) => {
-                    let rotate = sub_crops
+                    let rotate = config.allow_rotation
                         && crops.selected == Selected::Main
                         && rotation_handle(view, crops).0.distance(press) <= HANDLE_HIT;
                     let handle = handle_at(view, crops, crops.selected_local(), press);
@@ -1059,11 +1035,11 @@ fn crop_interaction(
                     } else {
                         match crops.moved_by_drag(start_mm.0, start_mm.1, bounds) {
                             Some(Selected::Sub(id)) => {
-                                ws.select_crop(Selected::Sub(id));
+                                on_action(CropAction::Select(Selected::Sub(id)));
                                 Some(DragKind::MoveSub(id))
                             }
                             Some(Selected::Main) => {
-                                ws.select_crop(Selected::Main);
+                                on_action(CropAction::Select(Selected::Main));
                                 Some(DragKind::MoveMain)
                             }
                             None => inside_bounds.then_some(DragKind::Draw),
@@ -1074,7 +1050,7 @@ fn crop_interaction(
         };
         state.drag = kind.map(|kind| Drag {
             kind,
-            start: ws.crop.clone(),
+            start: crops.cloned(),
             start_mm,
         });
     }
@@ -1084,14 +1060,10 @@ fn crop_interaction(
     {
         let now = view.to_mm(pointer);
         let (dx, dy) = (now.0 - drag.start_mm.0, now.1 - drag.start_mm.1);
-        let edit = |ws: &mut Workspace, apply: &dyn Fn(&mut CropSet)| {
-            if let Some(mut crops) = drag.start.clone() {
-                apply(&mut crops);
-                ws.edit_crop(|current, _| {
-                    let selected = current.selected;
-                    *current = crops;
-                    current.selected = selected;
-                });
+        let mut apply_to_start = |apply: &dyn Fn(&mut CropSet)| {
+            if let Some(mut next) = drag.start.clone() {
+                apply(&mut next);
+                on_action(CropAction::Update(next));
             }
         };
         match drag.kind {
@@ -1107,20 +1079,24 @@ fn crop_interaction(
                     (rect.x + rect.width, rect.y + rect.height),
                     (rect.x, rect.y + rect.height),
                 ]);
-                if rect.width >= crop::MIN_SIZE_MM && rect.height >= crop::MIN_SIZE_MM {
-                    ws.set_crop(rect);
+                if rect.width >= config.min_draw_mm && rect.height >= config.min_draw_mm {
+                    on_action(CropAction::Draw(rect));
                 }
             }
             DragKind::AddSub { anchor } => {
-                if let Some(crops) = &ws.crop {
+                if let Some(crops) = crops {
                     let rect = local_rect(anchor, crops.to_local(now.0, now.1));
                     state.draft = Some(crops.corners_of(rect));
                 }
             }
-            DragKind::MoveMain => edit(ws, &|c| c.move_main(dx, dy, bounds)),
-            DragKind::ResizeMain(handle) => edit(ws, &|c| c.resize_main(handle, dx, dy, bounds)),
-            DragKind::MoveSub(id) => edit(ws, &|c| c.move_sub(id, dx, dy)),
-            DragKind::ResizeSub(id, handle) => edit(ws, &|c| c.resize_sub(id, handle, dx, dy)),
+            DragKind::MoveMain => apply_to_start(&|c| c.move_main(dx, dy, bounds)),
+            DragKind::ResizeMain(handle) => {
+                apply_to_start(&|c| c.resize_main(handle, dx, dy, bounds))
+            }
+            DragKind::MoveSub(id) => apply_to_start(&|c| c.move_sub(id, dx, dy)),
+            DragKind::ResizeSub(id, handle) => {
+                apply_to_start(&|c| c.resize_sub(id, handle, dx, dy))
+            }
             DragKind::Rotate => {
                 if let Some(start) = &drag.start {
                     let (cx, cy) = start.centre();
@@ -1128,13 +1104,9 @@ fn crop_interaction(
                     let press = view.to_screen(drag.start_mm.0, drag.start_mm.1);
                     let turn = angle_about(centre, pointer) - angle_about(centre, press);
                     let angle = start.angle + turn;
-                    edit(ws, &|c| c.rotate_to(angle, bounds));
+                    apply_to_start(&|c| c.rotate_to(angle, bounds));
                 }
             }
-            DragKind::ItemMove
-            | DragKind::ItemResize(_)
-            | DragKind::ItemRotate
-            | DragKind::ItemDraw => {}
         }
     }
 
@@ -1143,23 +1115,77 @@ fn crop_interaction(
             kind: DragKind::AddSub { anchor },
             ..
         }) = &state.drag
-            && let (Some(pointer), Some(crops)) = (pointer, &ws.crop)
+            && let (Some(pointer), Some(crops)) = (pointer, crops)
         {
             let (x, y) = view.to_mm(pointer);
             let rect = local_rect(*anchor, crops.to_local(x, y));
-            if rect.width >= crop::MIN_SIZE_MM && rect.height >= crop::MIN_SIZE_MM {
-                ws.add_sub_crop(rect);
+            if rect.width >= config.min_draw_mm && rect.height >= config.min_draw_mm {
+                on_action(CropAction::AddSub(rect));
             }
         }
         if matches!(
             state.drag.as_ref().map(|d| &d.kind),
             Some(DragKind::AddSub { .. })
         ) {
-            ws.crop_tool = CropTool::Select;
+            on_action(CropAction::FinishSubTool);
         }
         state.drag = None;
         state.draft = None;
     }
+}
+
+fn crop_interaction(
+    ui: &mut Ui,
+    ws: &mut Workspace,
+    state: &mut CanvasState,
+    view: &Viewport,
+    response: &egui::Response,
+    texture: Option<egui::TextureId>,
+) {
+    let Some(bounds) = ws.bounds() else { return };
+    let editable = ws.preview.is_some();
+    let sub_crops = ws.sub_crops_enabled();
+    let crops = ws.crop.clone();
+
+    let config = CropEditorConfig {
+        editable,
+        allow_rotation: sub_crops,
+        allow_sub_crops: sub_crops,
+        tool: ws.crop_tool,
+        min_draw_mm: crop::MIN_SIZE_MM,
+        nudge_mm: (crop::NUDGE_MM, crop::NUDGE_LARGE_MM),
+    };
+    run_crop_interaction(
+        ui,
+        state,
+        view,
+        response,
+        bounds,
+        crops.as_ref(),
+        config,
+        |action| match action {
+            CropAction::Update(next) => ws.edit_crop(|current, _| {
+                let selected = current.selected;
+                *current = next;
+                current.selected = selected;
+            }),
+            CropAction::Draw(rect) => ws.set_crop(rect),
+            CropAction::Select(selected) => ws.select_crop(selected),
+            CropAction::AddSub(rect) => ws.add_sub_crop(rect),
+            CropAction::FinishSubTool => ws.crop_tool = CropTool::Select,
+            CropAction::Nudge(dx, dy) => {
+                if ws.crop.is_some() {
+                    ws.edit_crop(|crops, bounds| crops.nudge_by(dx, dy, bounds));
+                }
+            }
+            CropAction::SelectNeighbour(offset) => {
+                if let Some(crops) = &mut ws.crop {
+                    crops.select_neighbour(offset);
+                }
+            }
+            CropAction::RemoveSelectedSub => ws.remove_selected_sub_crop(),
+        },
+    );
 
     if editable && let Some(crops) = &ws.crop {
         paint_crops(
