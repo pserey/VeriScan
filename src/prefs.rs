@@ -275,6 +275,7 @@ mod tests {
             scope: Scope::All,
             subfolder: Some("exports".into()),
             naming: Naming::Automatic,
+            numbering: false,
         };
         let id = prefs.add_profile("Raw Subfolder", raw.clone()).unwrap();
         prefs.save(&path).unwrap();

@@ -44,11 +44,19 @@ impl From<tiff::TiffError> for ExportError {
 /// The first unused automatic name in `dir`, such as
 /// `VeriScan-2026-12-01-001.tif`.
 pub fn automatic_name(dir: &Path, date: NaiveDate, extension: &str) -> PathBuf {
-    next_name(dir, &format!("VeriScan-{date}"), extension)
+    next_name(dir, &format!("VeriScan-{date}"), extension, true)
 }
 
-/// The first unused `{prefix}-NNN.{extension}` in `dir`.
-pub fn next_name(dir: &Path, prefix: &str, extension: &str) -> PathBuf {
+/// The first unused name in `dir`. With `numbering`, always appends `-NNN`.
+/// Without `numbering`, uses `{prefix}.{extension}` when free and falls back
+/// to `{prefix}-001.{extension}`, `{prefix}-002.{extension}`, ... on collision.
+pub fn next_name(dir: &Path, prefix: &str, extension: &str, numbering: bool) -> PathBuf {
+    if !numbering {
+        let exact = dir.join(format!("{prefix}.{extension}"));
+        if !exact.exists() {
+            return exact;
+        }
+    }
     (1..)
         .map(|n| dir.join(format!("{prefix}-{n:03}.{extension}")))
         .find(|path| !path.exists())
@@ -58,22 +66,23 @@ pub fn next_name(dir: &Path, prefix: &str, extension: &str) -> PathBuf {
 /// Saves `image` as a TIFF in `dir` under the next automatic name and
 /// returns the path.
 pub fn save_tiff(image: &ScanImage, dir: &Path, date: NaiveDate) -> Result<PathBuf, ExportError> {
-    save_as(dir, &format!("VeriScan-{date}"), "tif", |file| {
+    save_as(dir, &format!("VeriScan-{date}"), "tif", true, |file| {
         write_tiff(image, file)
     })
 }
 
-/// Writes a new file `{prefix}-NNN.{extension}` in `dir`, retrying with the
-/// next number if another file takes the name first.
+/// Writes a new file in `dir`, retrying with the next name if another file
+/// takes the path first.
 fn save_as(
     dir: &Path,
     prefix: &str,
     extension: &str,
+    numbering: bool,
     mut write: impl FnMut(&mut BufWriter<File>) -> Result<(), ExportError>,
 ) -> Result<PathBuf, ExportError> {
     fs::create_dir_all(dir)?;
     loop {
-        let path = next_name(dir, prefix, extension);
+        let path = next_name(dir, prefix, extension, numbering);
         match publish(&path, &mut write) {
             Err(Publish::Exists) => continue,
             Err(Publish::Failed(error)) => return Err(error),
@@ -229,14 +238,18 @@ impl Scope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Naming {
-    /// `VeriScan-DATE-NNN`.
+    /// `VeriScan-DATE` (plus `-NNN` when numbering is on).
     #[default]
     Automatic,
-    /// `{prefix}-NNN`.
+    /// `{prefix}` (plus `-NNN` when numbering is on).
     Custom(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportSettings {
     pub format: Format,
@@ -244,6 +257,20 @@ pub struct ExportSettings {
     /// A single folder name under the base folder.
     pub subfolder: Option<String>,
     pub naming: Naming,
+    #[serde(default = "default_true")]
+    pub numbering: bool,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            format: Format::default(),
+            scope: Scope::default(),
+            subfolder: None,
+            naming: Naming::default(),
+            numbering: true,
+        }
+    }
 }
 
 /// A name that is one plain path component.
@@ -302,6 +329,7 @@ impl ExportSettings {
             &self.folder(base),
             &self.prefix(date),
             self.format.extension(),
+            self.numbering,
         ))
     }
 
@@ -399,7 +427,9 @@ pub fn run(
     let format = settings.format;
     if format == Format::Pdf {
         report.total_files = 1;
-        match save_as(&dir, &prefix, "pdf", |file| write_pdf(items, file)) {
+        match save_as(&dir, &prefix, "pdf", settings.numbering, |file| {
+            write_pdf(items, file)
+        }) {
             Ok(path) => {
                 report.saved = items.iter().map(|i| (i.id, path.clone())).collect();
                 report.files.push(path);
@@ -412,12 +442,18 @@ pub fn run(
     report.total_files = items.len();
     for (index, item) in items.iter().enumerate() {
         let image = prepare(item, format);
-        let result = save_as(&dir, &prefix, format.extension(), |file| match format {
-            Format::Tiff | Format::UnadjustedTiff => write_tiff(&image, file),
-            Format::Png => write_png(&image, file),
-            Format::Jpeg => write_jpeg(&image, file),
-            Format::Pdf => unreachable!(),
-        });
+        let result = save_as(
+            &dir,
+            &prefix,
+            format.extension(),
+            settings.numbering,
+            |file| match format {
+                Format::Tiff | Format::UnadjustedTiff => write_tiff(&image, file),
+                Format::Png => write_png(&image, file),
+                Format::Jpeg => write_jpeg(&image, file),
+                Format::Pdf => unreachable!(),
+            },
+        );
         match result {
             Ok(path) => {
                 report.saved.push((item.id, path.clone()));
@@ -848,6 +884,7 @@ mod tests {
             scope: Scope::All,
             subfolder: Some("exports".into()),
             naming: Naming::Custom("roll-12".into()),
+            ..Default::default()
         };
         let mut seen = Vec::new();
         let report = run(&items, &settings, &dir, date(), |done, total| {
@@ -949,6 +986,74 @@ mod tests {
             ..Default::default()
         };
         assert!(raw.constraint(false).unwrap().contains("not applied"));
+    }
+
+    #[test]
+    fn export_without_numbering_uses_exact_name_then_falls_back_to_001() {
+        let dir = scratch("unnumbered");
+        let items: Vec<Item> = (1..=3)
+            .map(|id| item(id, Samples::Eight(vec![id as u8; 6]), 1, 3, 300.0))
+            .collect();
+        let custom = ExportSettings {
+            format: Format::Tiff,
+            scope: Scope::All,
+            naming: Naming::Custom("test-name".into()),
+            numbering: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            custom.preview_name(&dir, date()),
+            Some(dir.join("test-name.tif"))
+        );
+        let report = run(&items, &custom, &dir, date(), |_, _| {});
+        assert!(report.failure.is_none());
+        let names: Vec<_> = report
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["test-name.tif", "test-name-001.tif", "test-name-002.tif"]
+        );
+        // Preview reflects the next unused fallback name once the exact name is taken.
+        assert_eq!(
+            custom.preview_name(&dir, date()),
+            Some(dir.join("test-name-003.tif"))
+        );
+
+        // Automatic naming also honours numbering off, with the same collision fallback.
+        let auto = ExportSettings {
+            format: Format::Png,
+            scope: Scope::All,
+            naming: Naming::Automatic,
+            numbering: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            auto.preview_name(&dir, date()),
+            Some(dir.join("VeriScan-2026-12-01.png"))
+        );
+        let report = run(&items[..2], &auto, &dir, date(), |_, _| {});
+        let names: Vec<_> = report
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["VeriScan-2026-12-01.png", "VeriScan-2026-12-01-001.png"]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_settings_without_numbering_field_default_to_numbered() {
+        let old =
+            r#"{"format":"Tiff","scope":"Selected","subfolder":null,"naming":{"Custom":"scan"}}"#;
+        let loaded: ExportSettings = serde_json::from_str(old).unwrap();
+        assert!(loaded.numbering);
+        assert_eq!(loaded.naming, Naming::Custom("scan".into()));
     }
 }
 

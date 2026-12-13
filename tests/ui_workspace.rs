@@ -1070,3 +1070,48 @@ fn theme_switcher_toggles_between_darkroom_and_flatbed_and_persists() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn export_numbering_toggle_controls_custom_and_automatic_names() {
+    let dir = std::env::temp_dir().join(format!("veriscan-ui-numbering-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (mut h, _control) = harness(Vec2::new(1280.0, 960.0), 1.0);
+    one_full_scan(&mut h);
+    h.state_mut().workspace_mut().base_folder = dir.clone();
+    h.get_by_label("Output").click();
+    h.step();
+    h.step();
+
+    // Numbering starts enabled: Automatic shows `-001.tif`.
+    assert!(h.state().workspace().export.numbering);
+    assert!(h.query_by_label_contains("-001.tif").is_some());
+
+    // Turning numbering off drops the suffix on Automatic naming too.
+    h.get_by_label("Numbering").click();
+    h.step();
+    h.step();
+    assert!(!h.state().workspace().export.numbering);
+    assert!(h.query_by_label_contains("-001.tif").is_none());
+
+    // Custom naming with numbering off previews and writes `Scan.tif`, then falls back to `Scan-001.tif`.
+    h.get_by_label("Custom").click();
+    h.step();
+    h.step();
+    assert!(h.query_by_label("Next: Scan.tif").is_some());
+
+    click_footer(&h, "Export");
+    h.step();
+    wait(&mut h, |ws| !ws.is_busy());
+    h.step();
+    assert!(dir.join("Scan.tif").exists());
+    assert!(h.query_by_label("Next: Scan-001.tif").is_some());
+
+    click_footer(&h, "Export");
+    h.step();
+    wait(&mut h, |ws| !ws.is_busy());
+    assert!(dir.join("Scan-001.tif").exists());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

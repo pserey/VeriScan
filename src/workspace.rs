@@ -2450,6 +2450,7 @@ mod tests {
             scope: Scope::All,
             subfolder: Some("exports".into()),
             naming: export::Naming::Automatic,
+            ..Default::default()
         };
         ws.save_profile("Raw Subfolder").unwrap();
         assert!(matches!(ws.profile_state(), ProfileState::Applied { .. }));

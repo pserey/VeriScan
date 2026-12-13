@@ -838,13 +838,14 @@ fn output_pane(ui: &mut Ui, ws: &mut Workspace, state: &mut InspectorState) {
 
     section(ui, "Naming", |ui| {
         let custom = matches!(ws.export.naming, export::Naming::Custom(_));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.radio(!custom, "Automatic").clicked() {
                 ws.export.naming = export::Naming::Automatic;
             }
             if ui.radio(custom, "Custom").clicked() && !custom {
                 ws.export.naming = export::Naming::Custom("Scan".into());
             }
+            ui.checkbox(&mut ws.export.numbering, "Numbering");
         });
         if let export::Naming::Custom(prefix) = &mut ws.export.naming {
             option_row(ui, "Name", |ui| {
