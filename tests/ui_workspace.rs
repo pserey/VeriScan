@@ -35,6 +35,7 @@ fn harness_with(
         .with_size(size)
         .wgpu()
         .build_eframe(move |cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             theme::install_fonts(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, theme::ThemeMode::Dark);
             cc.egui_ctx.set_zoom_factor(zoom);

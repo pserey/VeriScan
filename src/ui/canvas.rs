@@ -511,6 +511,7 @@ pub fn edit_tools(ui: &mut Ui, ws: &mut Workspace) {
             Icon::FlipHorizontal => {
                 ws.flip_selected();
             }
+            _ => {}
         }
     }
 }

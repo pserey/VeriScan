@@ -75,6 +75,7 @@ fn main() -> eframe::Result {
         "VeriScan",
         options,
         Box::new(move |cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             theme::install_fonts(&cc.egui_ctx);
             if let Some(scale) = args.scale {
                 cc.egui_ctx.set_zoom_factor(scale);

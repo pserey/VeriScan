@@ -231,6 +231,7 @@ fn live_film_main_crop_sub_crops_one_pass() {
         .with_size(Vec2::new(1024.0, 720.0))
         .wgpu()
         .build_eframe(move |cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             theme::install_fonts(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, theme::ThemeMode::Dark);
             let mut ws = Workspace::new(

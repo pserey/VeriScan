@@ -10,6 +10,7 @@ use eframe::egui::{
 
 use super::canvas::{self, CanvasState, Textures};
 use super::components::{ButtonState, action_button, focus_ring, format_bytes, job_status};
+use super::icons;
 use super::inspector::{self, InspectorState, PaneId};
 use super::theme::{self, CANVAS_MIN, INSPECTOR_MIN, INSPECTOR_WIDTH, tokens};
 use crate::workspace::{Action, NoticeLevel, View, Workspace};
@@ -22,7 +23,6 @@ pub struct VeriScanApp {
     ws: Workspace,
     canvas: CanvasState,
     textures: Textures,
-    logo: Option<egui::TextureHandle>,
     inspector: InspectorState,
     confirm: Option<Confirm>,
     /// The user confirmed closing with unexported captures.
@@ -42,7 +42,6 @@ impl VeriScanApp {
             ws,
             canvas: CanvasState::default(),
             textures: Textures::default(),
-            logo: None,
             inspector: InspectorState::default(),
             confirm: None,
             allow_close: false,
@@ -168,16 +167,6 @@ impl eframe::App for VeriScanApp {
         let ids: Vec<u64> = self.ws.session.iter().map(|c| c.id).collect();
         self.textures.retain(&ids);
         let t = tokens();
-        let logo = self.logo.get_or_insert_with(|| {
-            let logo = eframe::icon_data::from_png_bytes(include_bytes!("veriscan-logo-dark.png"))
-                .expect("the embedded VeriScan logo must be a valid PNG");
-            let size = [logo.width as usize, logo.height as usize];
-            ui.ctx().load_texture(
-                "VeriScan logo",
-                egui::ColorImage::from_rgba_unmultiplied(size, &logo.rgba),
-                egui::TextureOptions::LINEAR,
-            )
-        });
 
         egui::Panel::top("device-bar")
             .frame(
@@ -185,7 +174,7 @@ impl eframe::App for VeriScanApp {
                     .fill(t.panel)
                     .inner_margin(Margin::symmetric(14, 8)),
             )
-            .show(ui, |ui| device_bar(ui, &mut self.ws, logo));
+            .show(ui, |ui| device_bar(ui, &mut self.ws));
         egui::Panel::bottom("footer")
             .frame(
                 Frame::NONE
@@ -239,13 +228,10 @@ impl eframe::App for VeriScanApp {
     }
 }
 
-fn device_bar(ui: &mut Ui, ws: &mut Workspace, logo: &egui::TextureHandle) {
+fn device_bar(ui: &mut Ui, ws: &mut Workspace) {
     let t = tokens();
     ui.horizontal(|ui| {
-        let logo_size = logo.size_vec2();
-        ui.add(
-            egui::Image::new((logo.id(), logo_size * (24.0 / logo_size.y))).alt_text("VeriScan"),
-        );
+        ui.add(icons::logo_image(theme::mode(), 24.0));
         ui.add_space(12.0);
         let picker_label = ui.label(RichText::new("Scanner").color(t.muted_text));
         // Leave room for Refresh and the connection status in narrow windows.
