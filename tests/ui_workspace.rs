@@ -784,6 +784,18 @@ fn one_full_scan(h: &mut Harness<'_, VeriScanApp>) {
 fn captured_items_rotate_flip_and_crop_from_the_session_and_canvas() {
     let (mut h, _control) = harness(REFERENCE, 1.0);
     one_full_scan(&mut h);
+    for label in [
+        "Crop item",
+        "Rotate left",
+        "Rotate right",
+        "Flip horizontally",
+    ] {
+        assert_eq!(
+            h.query_all_by_label(label).count(),
+            1,
+            "`{label}` should appear only once (in the canvas toolbar)"
+        );
+    }
     let (w, hgt) = {
         let c = &h.state().workspace().session[0];
         (c.image.width, c.image.height)

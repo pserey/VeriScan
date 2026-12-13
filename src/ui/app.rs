@@ -416,8 +416,6 @@ fn thumbnails(ui: &mut Ui, ws: &mut Workspace, textures: &mut Textures) -> Optio
             {
                 ws.move_capture(id, -1);
             }
-            hairline_divider(ui);
-            canvas::edit_tools(ui, ws);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("thumbnails")

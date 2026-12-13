@@ -566,21 +566,17 @@ fn item_tools(ui: &mut Ui, ws: &mut Workspace) {
     edit_tools(ui, ws);
 }
 
-/// Crop, rotate, and flip buttons, in reading order whichever way the
-/// layout runs. Rotate and flip apply to every selected item; crop only to
-/// a single one.
-pub fn edit_tools(ui: &mut Ui, ws: &mut Workspace) {
+/// Crop, rotate, and flip buttons in the canvas toolbar. Rotate and flip
+/// apply to every selected item; crop only to a single one.
+fn edit_tools(ui: &mut Ui, ws: &mut Workspace) {
     let enabled =
         ws.view == View::Captured && ws.selected_capture().is_some() && ws.can_edit_items();
-    let mut icons = [
+    let icons = [
         Icon::Crop,
         Icon::RotateLeft,
         Icon::RotateRight,
         Icon::FlipHorizontal,
     ];
-    if ui.layout().prefer_right_to_left() {
-        icons.reverse();
-    }
     for icon in icons {
         let on = match icon {
             Icon::Crop => ws.can_crop_selected() && ws.post_crop.is_none(),
