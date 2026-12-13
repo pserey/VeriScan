@@ -75,11 +75,12 @@ fn main() -> eframe::Result {
         "VeriScan",
         options,
         Box::new(move |cc| {
-            theme::apply(&cc.egui_ctx);
+            theme::install_fonts(&cc.egui_ctx);
             if let Some(scale) = args.scale {
                 cc.egui_ctx.set_zoom_factor(scale);
             }
             if args.dev_scene {
+                theme::apply(&cc.egui_ctx, theme::ThemeMode::Dark);
                 return Ok(Box::new(DevScene::default()));
             }
             let ctx = cc.egui_ctx.clone();
@@ -94,6 +95,7 @@ fn main() -> eframe::Result {
                 let prefs = path.as_deref().map(Prefs::load).unwrap_or_default();
                 (Scanner::spawn_sane(Some(waker.clone())), prefs, path)
             };
+            theme::apply(&cc.egui_ctx, prefs.theme);
             let ws = Workspace::new(scanner, prefs, prefs_path, Some(waker));
             Ok(Box::new(VeriScanApp::new(ws)))
         }),

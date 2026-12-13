@@ -8,7 +8,7 @@ use eframe::egui::{self, ComboBox, DragValue, Frame, Margin, RichText, ScrollAre
 use super::components::{
     ButtonState, action_button, hint, invalid, job_status, option_row, section,
 };
-use super::theme::tokens;
+use super::theme::{self, ThemeMode, tokens};
 use crate::scanner::Progress;
 
 pub struct DevScene {
@@ -46,7 +46,27 @@ impl eframe::App for DevScene {
 
 impl DevScene {
     fn contents(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("VeriScan shared controls").heading().strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("VeriScan shared controls").font(theme::heading()));
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let current = theme::mode();
+                    if ui
+                        .selectable_label(current == ThemeMode::Light, "Flatbed")
+                        .clicked()
+                    {
+                        theme::apply(ui.ctx(), ThemeMode::Light);
+                    }
+                    if ui
+                        .selectable_label(current == ThemeMode::Dark, "Darkroom")
+                        .clicked()
+                    {
+                        theme::apply(ui.ctx(), ThemeMode::Dark);
+                    }
+                },
+            );
+        });
         hint(
             ui,
             "Development scene. Tab moves focus; the first button starts focused.",

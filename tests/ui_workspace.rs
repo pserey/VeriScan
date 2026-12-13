@@ -35,7 +35,8 @@ fn harness_with(
         .with_size(size)
         .wgpu()
         .build_eframe(move |cc| {
-            theme::apply(&cc.egui_ctx);
+            theme::install_fonts(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx, theme::ThemeMode::Dark);
             cc.egui_ctx.set_zoom_factor(zoom);
             let backend = backend.take().expect("built once");
             let scanner = Scanner::spawn(move || Ok(backend), None);

@@ -12,7 +12,7 @@ use crate::crop_set::{self, CropSet, Selected};
 use crate::edit::{self, Edits, Orientation, PixelRect};
 use crate::export::{self, ExportSettings, Scope};
 use crate::extract;
-use crate::prefs::{self, DeviceRef, InputPrefs, Prefs};
+use crate::prefs::{self, DeviceRef, InputPrefs, Prefs, ThemeMode};
 use crate::scanner::{
     Area, Capabilities, DeviceSummary, Event, JobId, JobKind, JobOutcome, LiveScan, Phase,
     PreviewDpi, Progress, ScanError, ScanImage, Scanner, Settings,
@@ -865,6 +865,17 @@ impl Workspace {
                 ),
             },
         });
+    }
+
+    pub fn theme(&self) -> ThemeMode {
+        self.prefs.theme
+    }
+
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        if self.prefs.theme != theme {
+            self.prefs.theme = theme;
+            self.save_prefs();
+        }
     }
 
     pub fn set_base_folder(&mut self, folder: PathBuf) {

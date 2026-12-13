@@ -8,13 +8,15 @@ use eframe::egui::{
     Ui, Vec2, WidgetInfo,
 };
 
-use super::theme::{self, CONTROL_HEIGHT, FOCUS_WIDTH, GAP, GROUP_GAP, RADIUS, tokens};
+use super::theme::{
+    self, CONTROL_HEIGHT, FOCUS_WIDTH, GAP, GROUP_GAP, RADIUS, RADIUS_SM, tokens,
+};
 use crate::scanner::Progress;
 
 /// A short heading followed by aligned option rows.
 pub fn section<R>(ui: &mut Ui, heading: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(GROUP_GAP / 2.0);
-    ui.label(RichText::new(heading).heading().strong());
+    ui.label(RichText::new(heading).font(theme::section()).color(tokens().text));
     ui.add_space(2.0);
     let result = contents(ui);
     ui.add_space(GROUP_GAP / 2.0);
@@ -51,7 +53,7 @@ pub fn option_row(ui: &mut Ui, label: &str, value: impl FnOnce(&mut Ui) -> Respo
 
 /// A muted explanatory line, for example why a control is disabled.
 pub fn hint(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).small().color(tokens().muted_text));
+    ui.label(RichText::new(text).small().color(tokens().subtle_text));
 }
 
 /// An inline validation message paired with the error colour.
@@ -73,8 +75,10 @@ pub enum ButtonState {
 /// A verb button. `primary` draws the accent fill (one per context).
 pub fn action_button(ui: &mut Ui, label: &str, primary: bool, state: ButtonState) -> Response {
     let t = tokens();
-    let font = theme::body();
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, t.text);
+    let font = theme::button();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), t.text);
     let spinner = 14.0;
     let busy = state == ButtonState::Busy;
     let extra = if busy { spinner + 6.0 } else { 0.0 };
@@ -88,18 +92,18 @@ pub fn action_button(ui: &mut Ui, label: &str, primary: bool, state: ButtonState
     response
         .widget_info(|| WidgetInfo::labeled(Role::Button, state != ButtonState::Disabled, label));
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered() && state == ButtonState::Ready;
+        let ready = state == ButtonState::Ready;
+        let pressed = ready && response.is_pointer_button_down_on();
+        let hovered = ready && response.hovered();
         let (fill, text, outline) = match (primary, state) {
-            (true, ButtonState::Disabled) => (t.field, t.muted_text, t.divider),
+            (true, ButtonState::Disabled) => (t.field, t.subtle_text, t.divider),
+            (true, _) if pressed => (t.accent_pressed, t.on_accent, t.accent_pressed),
+            (true, _) if hovered => (t.accent_hover, t.on_accent, t.accent_hover),
             (true, _) => (t.accent, t.on_accent, t.accent),
-            (false, ButtonState::Disabled) => (t.field, t.muted_text, t.divider),
-            (false, _) if hovered => (t.field_hover, t.text, t.control_outline),
+            (false, ButtonState::Disabled) => (t.field, t.subtle_text, t.divider),
+            (false, _) if pressed => (t.field_active, t.text, t.accent),
+            (false, _) if hovered => (t.field_hover, t.text, t.control_outline_hover),
             (false, _) => (t.field, t.text, t.control_outline),
-        };
-        let fill = if primary && hovered {
-            fill.gamma_multiply(1.08)
-        } else {
-            fill
         };
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(RADIUS), fill);
@@ -122,7 +126,7 @@ pub fn action_button(ui: &mut Ui, label: &str, primary: bool, state: ButtonState
             egui::pos2(x, rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            theme::body(),
+            font,
             text,
         );
         if response.has_focus() {
@@ -166,6 +170,7 @@ pub fn job_status(ui: &mut Ui, phase: &str, elapsed: Duration, progress: Progres
                     egui::ProgressBar::new(fraction)
                         .desired_width(width)
                         .desired_height(8.0)
+                        .corner_radius(CornerRadius::same(RADIUS_SM))
                         .fill(t.accent),
                 );
                 ui.label(
@@ -179,6 +184,7 @@ pub fn job_status(ui: &mut Ui, phase: &str, elapsed: Duration, progress: Progres
                     egui::ProgressBar::new(0.0)
                         .desired_width(width)
                         .desired_height(8.0)
+                        .corner_radius(CornerRadius::same(RADIUS_SM))
                         .animate(true)
                         .fill(t.accent),
                 );

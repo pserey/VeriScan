@@ -57,9 +57,19 @@ pub struct InputPrefs {
     pub depth: Option<u32>,
 }
 
+/// Interface colour theme: Darkroom (dark, default) or Flatbed (light).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub theme: ThemeMode,
     pub last_device: Option<DeviceRef>,
     /// Device key → source → Input selection.
     pub inputs: BTreeMap<String, BTreeMap<String, InputPrefs>>,
@@ -246,6 +256,8 @@ mod tests {
             .join(format!("veriscan-prefs-{}", std::process::id()))
             .join("settings.json");
         let mut prefs = Prefs::default();
+        assert_eq!(prefs.theme, ThemeMode::Dark);
+        prefs.theme = ThemeMode::Light;
         let input = InputPrefs {
             mode: Some("Color".into()),
             resolution: Some(600.0),
@@ -267,7 +279,11 @@ mod tests {
         let id = prefs.add_profile("Raw Subfolder", raw.clone()).unwrap();
         prefs.save(&path).unwrap();
         let loaded = Prefs::load(&path);
+        assert_eq!(loaded.theme, ThemeMode::Light);
         assert_eq!(loaded.profile(&id).unwrap().settings, raw);
+        // Existing settings without a `theme` field default to dark.
+        fs::write(&path, br#"{"last_device":null}"#).unwrap();
+        assert_eq!(Prefs::load(&path).theme, ThemeMode::Dark);
         fs::write(&path, b"not json").unwrap();
         assert_eq!(Prefs::load(&path), Prefs::default());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();

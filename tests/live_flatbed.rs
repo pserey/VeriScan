@@ -118,7 +118,8 @@ fn live_flatbed_two_pages_export_in_order() {
         .with_size(Vec2::new(1024.0, 720.0))
         .wgpu()
         .build_eframe(|cc| {
-            theme::apply(&cc.egui_ctx);
+            theme::install_fonts(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx, theme::ThemeMode::Dark);
             let mut ws = Workspace::new(Scanner::spawn_sane(None), Prefs::default(), None, None);
             ws.base_folder = std::env::var_os("VERISCAN_LIVE_OUT")
                 .map(PathBuf::from)
