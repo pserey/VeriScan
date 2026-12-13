@@ -997,3 +997,64 @@ fn item_crop_turns_with_its_rotation_handle() {
     assert!((c.edits.angle - angle).abs() < 1e-9);
     assert_eq!((c.image.width, c.image.height), (inner.width, inner.height));
 }
+
+#[test]
+fn theme_switcher_toggles_between_darkroom_and_flatbed_and_persists() {
+    let dir = std::env::temp_dir().join(format!("veriscan-ui-theme-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let prefs_path = dir.join("settings.json");
+    let path_for_ws = prefs_path.clone();
+
+    let (backend, _control) =
+        SimBackend::new(vec![SimDevice::flatbed_with_transparency("flatbed")]);
+    let mut backend = Some(backend);
+    let mut h = Harness::builder()
+        .with_size(REFERENCE)
+        .wgpu()
+        .build_eframe(move |cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            theme::install_fonts(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx, theme::ThemeMode::Dark);
+            let backend = backend.take().expect("built once");
+            let scanner = Scanner::spawn(move || Ok(backend), None);
+            VeriScanApp::new(Workspace::new(
+                scanner,
+                Prefs::default(),
+                Some(path_for_ws.clone()),
+                None,
+            ))
+        });
+
+    wait(&mut h, |ws| !ws.discovering);
+    h.get_by_label("Open Simulated flatbed").click();
+    wait(&mut h, |ws| ws.device.is_some());
+    assert_eq!(h.state().workspace().theme(), theme::ThemeMode::Dark);
+
+    // Switch to Flatbed (light) and verify state + persistence.
+    h.get_by_label("Flatbed").click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().workspace().theme(), theme::ThemeMode::Light);
+    assert_eq!(Prefs::load(&prefs_path).theme, theme::ThemeMode::Light);
+
+    click_footer(&h, "Preview");
+    wait(&mut h, |ws| ws.preview.is_some() && !ws.is_busy());
+    shot(&mut h, "21-flatbed-preview");
+
+    click_footer(&h, "Scan");
+    h.step();
+    wait(&mut h, |ws| !ws.session.is_empty() && !ws.is_busy());
+    h.get_by_label("Output").click();
+    h.step();
+    h.step();
+    shot(&mut h, "22-flatbed-captured-output");
+
+    // Switch back to Darkroom (dark) and verify persistence.
+    h.get_by_label("Darkroom").click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().workspace().theme(), theme::ThemeMode::Dark);
+    assert_eq!(Prefs::load(&prefs_path).theme, theme::ThemeMode::Dark);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

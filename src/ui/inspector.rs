@@ -152,11 +152,11 @@ fn inspector_tabs(ui: &mut Ui, active: &mut PaneId) {
                     focus_ring(ui, rect.shrink(2.0));
                 }
             }
-            if selected {
-                active_rect = Some(rect);
-            }
             if response.clicked() {
                 *active = pane;
+            }
+            if *active == pane {
+                active_rect = Some(rect);
             }
         }
         active_rect
@@ -521,7 +521,7 @@ fn sub_crop_tools(ui: &mut Ui, ws: &mut Workspace) {
         ui.horizontal(|ui| {
             let add = ui.add_enabled(
                 ready && ws.crop.is_some(),
-                egui::Button::selectable(ws.crop_tool == CropTool::AddSubCrop, "Add sub-crop"),
+                egui::Button::new("Add sub-crop").selected(ws.crop_tool == CropTool::AddSubCrop),
             );
             if add.clicked() {
                 ws.crop_tool = toggle(ws.crop_tool, CropTool::AddSubCrop);
