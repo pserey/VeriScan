@@ -329,27 +329,13 @@ impl CropSet {
     /// fields are in source mm; sub-crop fields in mm from the main crop's
     /// top-left.
     pub fn set_field(&mut self, field: Field, value: f64, source: Area) {
+        if !value.is_finite() {
+            return;
+        }
         match self.selected {
             Selected::Main => {
                 if self.is_rotated() {
-                    let before = self.clone();
-                    let main = self.main;
-                    match field {
-                        Field::X => self.main.x = value,
-                        Field::Y => self.main.y = value,
-                        Field::Width => self.set_local_edges(
-                            0.0,
-                            0.0,
-                            value.max(crop::MIN_SIZE_MM),
-                            main.height,
-                        ),
-                        Field::Height => {
-                            self.set_local_edges(0.0, 0.0, main.width, value.max(crop::MIN_SIZE_MM))
-                        }
-                    }
-                    if !self.fits(source) {
-                        *self = before;
-                    }
+                    self.set_rotated_field(field, value, source);
                 } else {
                     let updated = crop::set_field(self.main, field, value, source);
                     let (left, top) = (updated.x - self.main.x, updated.y - self.main.y);
@@ -372,6 +358,116 @@ impl CropSet {
                 }
             }
         }
+    }
+
+    /// Applies a numeric edit to a rotated main crop, shrinking it to stay on
+    /// `source` instead of rejecting inputs that would overflow an edge.
+    fn set_rotated_field(&mut self, field: Field, value: f64, source: Area) {
+        let before = self.clone();
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        let (s, c) = (sin.abs(), cos.abs());
+        let min_w = crop::MIN_SIZE_MM.min(source.width);
+        let min_h = crop::MIN_SIZE_MM.min(source.height);
+        let (sx0, sx1) = (source.x, source.x + source.width);
+        let (sy0, sy1) = (source.y, source.y + source.height);
+        match field {
+            Field::X => {
+                let h = self.main.height;
+                let cy = self.main.y + h / 2.0;
+                let x_max = sx1 - (min_w * (1.0 + c) + h * s) / 2.0;
+                let mut x = value.min(x_max);
+                let w_right = (2.0 * (sx1 - x) - h * s) / (1.0 + c);
+                let w_vert = if s > EPS {
+                    (2.0 * (cy - sy0).min(sy1 - cy) - h * c) / s
+                } else {
+                    f64::INFINITY
+                };
+                let mut w = self.main.width.min(w_right).min(w_vert);
+                if w >= min_w {
+                    let x_min = sx0 + (h * s - w * (1.0 - c)) / 2.0;
+                    if x < x_min {
+                        x = x_min;
+                        w = w.min((2.0 * (sx1 - x) - h * s) / (1.0 + c));
+                    }
+                }
+                if w >= min_w {
+                    self.main.x = x;
+                    self.main.width = w;
+                }
+            }
+            Field::Y => {
+                let w = self.main.width;
+                let cx = self.main.x + w / 2.0;
+                let y_max = sy1 - (min_h * (1.0 + c) + w * s) / 2.0;
+                let mut y = value.min(y_max);
+                let h_bottom = (2.0 * (sy1 - y) - w * s) / (1.0 + c);
+                let h_horiz = if s > EPS {
+                    (2.0 * (cx - sx0).min(sx1 - cx) - w * c) / s
+                } else {
+                    f64::INFINITY
+                };
+                let mut h = self.main.height.min(h_bottom).min(h_horiz);
+                if h >= min_h {
+                    let y_min = sy0 + (w * s - h * (1.0 - c)) / 2.0;
+                    if y < y_min {
+                        y = y_min;
+                        h = h.min((2.0 * (sy1 - y) - w * s) / (1.0 + c));
+                    }
+                }
+                if h >= min_h {
+                    self.main.y = y;
+                    self.main.height = h;
+                }
+            }
+            Field::Width => {
+                let height = self.main.height;
+                self.fit_rotated_size(value.max(min_w), min_w, source, |crop, w| {
+                    crop.set_local_edges(0.0, 0.0, w, height);
+                });
+            }
+            Field::Height => {
+                let width = self.main.width;
+                self.fit_rotated_size(value.max(min_h), min_h, source, |crop, h| {
+                    crop.set_local_edges(0.0, 0.0, width, h);
+                });
+            }
+        }
+        if !self.fits(source) {
+            *self = before;
+        }
+    }
+
+    fn fit_rotated_size(
+        &mut self,
+        target: f64,
+        min_size: f64,
+        source: Area,
+        apply: impl Fn(&mut Self, f64),
+    ) {
+        let before = self.clone();
+        apply(self, target);
+        if self.fits(source) {
+            return;
+        }
+        let mut lo_crop = before.clone();
+        apply(&mut lo_crop, min_size);
+        if !lo_crop.fits(source) {
+            *self = before;
+            return;
+        }
+        let (mut lo, mut hi) = (min_size, target);
+        for _ in 0..50 {
+            let mid = (lo + hi) / 2.0;
+            let mut probe = before.clone();
+            apply(&mut probe, mid);
+            if probe.fits(source) {
+                lo = mid;
+                lo_crop = probe;
+            } else {
+                hi = mid;
+            }
+        }
+        *self = lo_crop;
     }
 
     /// The rectangle edited by handles for the current selection, in local
@@ -599,6 +695,51 @@ mod tests {
         assert!((set.sub(id).unwrap().area.x - 3.0).abs() < 1e-9);
         set.set_field(Field::Width, 1000.0, FILM);
         assert!((set.sub(id).unwrap().area.width - 37.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn typed_fields_shrink_main_crop_to_source_when_straight_or_rotated() {
+        // Straight full-bed crop: typing X shrinks width so the right edge stays at the bed edge.
+        let mut full = CropSet::new(FILM);
+        full.set_field(Field::X, 50.0, FILM);
+        assert!((full.main.x - 50.0).abs() < 1e-6);
+        assert!((full.main.width - 150.0).abs() < 1e-6);
+        full.set_field(Field::Y, 60.0, FILM);
+        assert!((full.main.y - 60.0).abs() < 1e-6);
+        assert!((full.main.height - (FILM.height - 60.0)).abs() < 1e-6);
+
+        // Rotated crop: typing X, Y, Width, or Height shrinks to fit instead of ignoring input.
+        let mut rotated = CropSet::new(area(20.0, 30.0, 140.0, 100.0));
+        rotated.rotate_to(5.0, FILM);
+        assert!(rotated.fits(FILM));
+
+        rotated.set_field(Field::X, 80.0, FILM);
+        assert!((rotated.main.x - 80.0).abs() < 1e-6);
+        assert!(rotated.main.width < 140.0);
+        assert!(rotated.fits(FILM));
+        let b = rotated.bounds();
+        assert!((b.x + b.width - FILM.width).abs() < 1e-4);
+
+        rotated.set_field(Field::Y, 180.0, FILM);
+        assert!((rotated.main.y - 180.0).abs() < 1e-6);
+        assert!(rotated.main.height < 100.0);
+        assert!(rotated.fits(FILM));
+        let b = rotated.bounds();
+        assert!((b.y + b.height - FILM.height).abs() < 1e-4);
+
+        let before_w = rotated.main.width;
+        rotated.set_field(Field::Width, 500.0, FILM);
+        assert!(rotated.fits(FILM));
+        assert!(rotated.main.width >= before_w - 1e-6);
+
+        let mut wide = CropSet::new(area(20.0, 30.0, 40.0, 40.0));
+        wide.rotate_to(10.0, FILM);
+        wide.set_field(Field::Width, 500.0, FILM);
+        assert!(wide.fits(FILM));
+        assert!(wide.main.width > 100.0);
+        wide.set_field(Field::Height, 500.0, FILM);
+        assert!(wide.fits(FILM));
+        assert!(wide.main.height > 100.0);
     }
 
     #[test]

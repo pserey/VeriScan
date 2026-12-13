@@ -226,27 +226,34 @@ pub enum Field {
     Height,
 }
 
-/// Applies a committed numeric edit. Position edits keep the size; size
-/// edits keep the position where they fit.
+/// Applies a committed numeric edit. When a value would place part of the
+/// crop outside `bounds`, the typed edge is kept (clamped so at least the
+/// minimum size fits) and the crop shrinks to the edge of `bounds`.
 pub fn set_field(area: Area, field: Field, value: f64, bounds: Area) -> Area {
     if !value.is_finite() {
         return area;
     }
+    let min_w = MIN_SIZE_MM.min(bounds.width);
+    let min_h = MIN_SIZE_MM.min(bounds.height);
+    let max_x = bounds.x + bounds.width;
+    let max_y = bounds.y + bounds.height;
     match field {
-        Field::X => move_by(area, value - area.x, 0.0, bounds),
-        Field::Y => move_by(area, 0.0, value - area.y, bounds),
+        Field::X => {
+            let x = value.clamp(bounds.x, max_x - min_w);
+            let width = area.width.min(max_x - x).max(min_w);
+            Area { x, width, ..area }
+        }
+        Field::Y => {
+            let y = value.clamp(bounds.y, max_y - min_h);
+            let height = area.height.min(max_y - y).max(min_h);
+            Area { y, height, ..area }
+        }
         Field::Width => {
-            let width = value.clamp(
-                MIN_SIZE_MM.min(bounds.width),
-                bounds.x + bounds.width - area.x,
-            );
+            let width = value.clamp(min_w, max_x - area.x);
             Area { width, ..area }
         }
         Field::Height => {
-            let height = value.clamp(
-                MIN_SIZE_MM.min(bounds.height),
-                bounds.y + bounds.height - area.y,
-            );
+            let height = value.clamp(min_h, max_y - area.y);
             Area { height, ..area }
         }
     }
@@ -440,11 +447,35 @@ mod tests {
     }
 
     #[test]
-    fn crop_numeric_fields_clamp() {
+    fn crop_numeric_fields_clamp_and_shrink_to_bounds() {
+        // Typing X or Y on a full-bed crop moves that edge and shrinks to the far edge.
+        assert!(close(
+            set_field(BED, Field::X, 50.0, BED),
+            area(50.0, 0.0, 166.0, 297.0)
+        ));
+        assert!(close(
+            set_field(BED, Field::Y, 40.0, BED),
+            area(0.0, 40.0, 216.0, 257.0)
+        ));
+
         let start = area(10.0, 10.0, 20.0, 20.0);
+        // When the shifted crop fits, its size is preserved.
+        assert!(close(
+            set_field(start, Field::X, 50.0, BED),
+            area(50.0, 10.0, 20.0, 20.0)
+        ));
+        // Past the far edge, it shrinks to fit; past max - MIN_SIZE_MM, it clamps to MIN_SIZE_MM.
+        assert!(close(
+            set_field(start, Field::X, 210.0, BED),
+            area(210.0, 10.0, 6.0, 20.0)
+        ));
         assert!(close(
             set_field(start, Field::X, 300.0, BED),
-            area(196.0, 10.0, 20.0, 20.0)
+            area(215.0, 10.0, 1.0, 20.0)
+        ));
+        assert!(close(
+            set_field(start, Field::Y, 290.0, BED),
+            area(10.0, 290.0, 20.0, 7.0)
         ));
         assert!(close(
             set_field(start, Field::Width, 500.0, BED),
